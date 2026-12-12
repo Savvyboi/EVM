@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
   Columns2,
   Crosshair,
   Download,
   Flame,
   Gauge,
+  Info,
   Loader2,
   Pause,
   Play,
   Repeat,
+  ShieldCheck,
+  Sparkles,
   SplitSquareHorizontal,
+  Waves,
 } from 'lucide-react';
-import type { JobMetrics, UploadResponse } from '../api/client';
-import { exportFramesToVideoBlob } from '../engine/videoExport';
+import type { JobMetrics, ProbeSignal, UploadResponse } from '../api/client';
+import {
+  exportAnnotatedFramesToVideoBlob,
+  exportFramesToVideoBlob,
+} from '../engine/videoExport';
 import { SignalChart } from './SignalChart';
 
 interface ComparisonPlayerProps {
@@ -25,9 +34,11 @@ interface ComparisonPlayerProps {
   fLow: number;
   fHigh: number;
   metrics: JobMetrics | null;
+  onExportCsv?: () => void;
+  onExportJson?: () => void;
 }
 
-type ViewMode = 'side_by_side' | 'wipe' | 'heatmap';
+type ViewMode = 'side_by_side' | 'wipe' | 'heatmap' | 'ods_phase';
 
 function formatSeconds(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00.0';
@@ -56,6 +67,35 @@ function drawTrackingReticle(ctx: CanvasRenderingContext2D, box: number[]): void
   ctx.restore();
 }
 
+function drawProbePins(
+  ctx: CanvasRenderingContext2D,
+  probes: ProbeSignal[],
+  scaleX: number,
+  scaleY: number,
+): void {
+  for (const p of probes) {
+    const px = p.x * scaleX;
+    const py = p.y * scaleY;
+    ctx.save();
+    ctx.fillStyle = p.color;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = 'bold 10px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    const tw = ctx.measureText(p.label).width;
+    ctx.fillRect(px + 6, py - 7, tw + 6, 14);
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(p.label, px + 9, py);
+    ctx.restore();
+  }
+}
+
 function infernoColor(v: number): [number, number, number] {
   const t = Math.min(1, Math.max(0, v));
   if (t < 0.33) {
@@ -70,6 +110,77 @@ function infernoColor(v: number): [number, number, number] {
   return [245, Math.round(120 + u * 130), Math.round(40 + u * 140)];
 }
 
+function fillOdsPhasePixels(
+  origData: Uint8ClampedArray,
+  magData: Uint8ClampedArray,
+  outData: Uint8ClampedArray,
+): void {
+  for (let i = 0; i < origData.length; i += 4) {
+    const r0 = origData[i];
+    const g0 = origData[i + 1];
+    const b0 = origData[i + 2];
+    const y0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+    const y1 = 0.299 * magData[i] + 0.587 * magData[i + 1] + 0.114 * magData[i + 2];
+    const signedDiff = y1 - y0;
+    const mag = Math.min(1, Math.abs(signedDiff) / 28);
+    const blend = Math.min(0.85, mag * 1.15);
+
+    // Cyan (+phase / expanding) vs Magenta (-phase / contracting)
+    const tr = signedDiff >= 0 ? 34 : 236;
+    const tg = signedDiff >= 0 ? 211 : 72;
+    const tb = signedDiff >= 0 ? 238 : 153;
+
+    const base = y0 * 0.7;
+    outData[i] = Math.round(base * (1 - blend) + tr * blend);
+    outData[i + 1] = Math.round(base * (1 - blend) + tg * blend);
+    outData[i + 2] = Math.round(base * (1 - blend) + tb * blend);
+    outData[i + 3] = 255;
+  }
+}
+
+function drawOdsQuiverArrows(
+  origData: Uint8ClampedArray,
+  magData: Uint8ClampedArray,
+  w: number,
+  h: number,
+  ctxOverlay: CanvasRenderingContext2D,
+): void {
+  const step = Math.max(16, Math.round(Math.min(w, h) / 12));
+  ctxOverlay.save();
+  ctxOverlay.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+  ctxOverlay.lineWidth = 1.25;
+  for (let y = step; y < h - step; y += step) {
+    for (let x = step; x < w - step; x += step) {
+      const idx = (y * w + x) * 4;
+      const dY =
+        0.299 * (magData[idx] - origData[idx]) +
+        0.587 * (magData[idx + 1] - origData[idx + 1]) +
+        0.114 * (magData[idx + 2] - origData[idx + 2]);
+      if (Math.abs(dY) < 6) continue;
+
+      const rIdx = (y * w + x + 1) * 4;
+      const lIdx = (y * w + x - 1) * 4;
+      const bIdx = ((y + 1) * w + x) * 4;
+      const tIdx = ((y - 1) * w + x) * 4;
+      const gx = origData[rIdx] - origData[lIdx];
+      const gy = origData[bIdx] - origData[tIdx];
+      const gNorm = Math.hypot(gx, gy);
+      if (gNorm < 4) continue;
+
+      const len = Math.max(-10, Math.min(10, (dY / 18) * 9));
+      const vx = (gx / gNorm) * len;
+      const vy = (gy / gNorm) * len;
+      ctxOverlay.beginPath();
+      ctxOverlay.moveTo(x, y);
+      ctxOverlay.lineTo(x + vx, y + vy);
+      ctxOverlay.stroke();
+      ctxOverlay.fillStyle = dY >= 0 ? '#22d3ee' : '#ec4899';
+      ctxOverlay.fillRect(x + vx - 1.5, y + vy - 1.5, 3, 3);
+    }
+  }
+  ctxOverlay.restore();
+}
+
 export function ComparisonPlayer({
   video,
   resultUrl,
@@ -80,6 +191,8 @@ export function ComparisonPlayer({
   fLow,
   fHigh,
   metrics,
+  onExportCsv,
+  onExportJson,
 }: ComparisonPlayerProps) {
   const isBrowserFramesMode = Boolean(
     magnifiedFrames &&
@@ -106,23 +219,24 @@ export function ComparisonPlayer({
   const [loop, setLoop] = useState(true);
   const [showTrackBox, setShowTrackBox] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
+  const [isExportingAnnotated, setIsExportingAnnotated] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
   const desiredTimeRef = useRef(0);
   const wasPlayingRef = useRef(false);
 
-  // Use metrics.processed_width/height so Server-mode SVG tracking overlay aligns accurately even on >640px inputs
   const fWidth = metrics?.processed_width ?? frameWidth ?? video.browser_width ?? video.width;
   const fHeight = metrics?.processed_height ?? frameHeight ?? video.browser_height ?? video.height;
-  const effectiveFps = frameFps ?? video.fps ?? 24;
+  const playFps = frameFps ?? video.fps ?? 24;
+  const effectiveSignalFps = metrics?.effective_fps ?? playFps;
   const totalFrames = isBrowserFramesMode
     ? Math.min(video.browser_frames!.length, magnifiedFrames!.length)
     : 0;
-  const canvasDuration = isBrowserFramesMode ? totalFrames / effectiveFps : duration;
+  const canvasDuration = isBrowserFramesMode ? totalFrames / playFps : duration;
   const trackedBoxes = metrics?.tracked_boxes ?? null;
   const hasTrackedBoxes = Boolean(trackedBoxes && trackedBoxes.length > 0);
+  const probes = metrics?.signal_analysis?.probe_signals ?? [];
 
-  // Persistent offscreen canvases + reusable ImageData (zero per-frame GC allocations)
   const offscreenCanvases = useMemo(() => {
     if (!isBrowserFramesMode) return null;
     const origC = document.createElement('canvas');
@@ -152,7 +266,6 @@ export function ComparisonPlayer({
     };
   }, [isBrowserFramesMode, fWidth, fHeight]);
 
-  // Offscreen scratch canvases for Server-mode live Heatmap rendering
   const serverHeatScratch = useMemo(() => {
     if (isBrowserFramesMode) return null;
     const c1 = document.createElement('canvas');
@@ -197,6 +310,8 @@ export function ComparisonPlayer({
       magCtx.putImageData(magImgData, 0, 0);
 
       const box = showTrackBox && trackedBoxes ? trackedBoxes[idx] : undefined;
+      const pScaleX = fWidth / Math.max(1, video.width);
+      const pScaleY = fHeight / Math.max(1, video.height);
 
       if (viewMode === 'side_by_side') {
         const oCtx = origCanvasRef.current?.getContext('2d');
@@ -204,7 +319,11 @@ export function ComparisonPlayer({
           oCtx.drawImage(origC, 0, 0);
           if (box) drawTrackingReticle(oCtx, box);
         }
-        magCanvasRef.current?.getContext('2d')?.drawImage(magC, 0, 0);
+        const mCtx = magCanvasRef.current?.getContext('2d');
+        if (mCtx) {
+          mCtx.drawImage(magC, 0, 0);
+          if (probes.length > 0) drawProbePins(mCtx, probes, pScaleX, pScaleY);
+        }
       } else if (viewMode === 'wipe') {
         const ctx = wipeCanvasRef.current?.getContext('2d');
         if (ctx) {
@@ -219,6 +338,18 @@ export function ComparisonPlayer({
           ctx.clip();
           ctx.drawImage(magC, 0, 0);
           ctx.restore();
+          if (probes.length > 0) drawProbePins(ctx, probes, pScaleX, pScaleY);
+        }
+      } else if (viewMode === 'ods_phase') {
+        const hCanvas = heatmapCanvasRef.current;
+        const hCtx = hCanvas?.getContext('2d');
+        if (hCtx) {
+          fillOdsPhasePixels(origRgba, magRgba, heatImgData.data);
+          heatCtx.putImageData(heatImgData, 0, 0);
+          hCtx.drawImage(offscreenCanvases.heatC, 0, 0);
+          drawOdsQuiverArrows(origRgba, magRgba, fWidth, fHeight, hCtx);
+          if (box) drawTrackingReticle(hCtx, box);
+          if (probes.length > 0) drawProbePins(hCtx, probes, pScaleX, pScaleY);
         }
       } else {
         const hData = heatImgData.data;
@@ -243,6 +374,7 @@ export function ComparisonPlayer({
           heatCtx.putImageData(heatImgData, 0, 0);
           hCtx.drawImage(offscreenCanvases.heatC, 0, 0);
           if (box) drawTrackingReticle(hCtx, box);
+          if (probes.length > 0) drawProbePins(hCtx, probes, pScaleX, pScaleY);
         }
       }
     },
@@ -251,6 +383,8 @@ export function ComparisonPlayer({
       offscreenCanvases,
       totalFrames,
       video.browser_frames,
+      video.width,
+      video.height,
       magnifiedFrames,
       fWidth,
       fHeight,
@@ -258,11 +392,12 @@ export function ComparisonPlayer({
       wipePercent,
       showTrackBox,
       trackedBoxes,
+      probes,
     ],
   );
 
   const currentFrameIdx = Math.min(
-    Math.max(0, Math.floor(currentTime * effectiveFps)),
+    Math.max(0, Math.floor(currentTime * playFps)),
     Math.max(0, (trackedBoxes?.length ?? totalFrames) - 1),
   );
 
@@ -271,7 +406,6 @@ export function ComparisonPlayer({
     drawBrowserFrameAt(currentFrameIdx);
   }, [isBrowserFramesMode, currentFrameIdx, drawBrowserFrameAt]);
 
-  // Smooth rAF loop for Browser mode playback
   useEffect(() => {
     if (!isBrowserFramesMode || !isPlaying || totalFrames === 0) return;
 
@@ -284,7 +418,7 @@ export function ComparisonPlayer({
       lastTs = now;
       cur += dt * playbackRate;
 
-      const maxDur = totalFrames / effectiveFps;
+      const maxDur = totalFrames / playFps;
       if (cur >= maxDur) {
         if (loop) {
           cur = cur % maxDur;
@@ -304,12 +438,12 @@ export function ComparisonPlayer({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isBrowserFramesMode, isPlaying, playbackRate, loop, totalFrames, effectiveFps]);
+  }, [isBrowserFramesMode, isPlaying, playbackRate, loop, totalFrames, playFps]);
 
-  // Smooth rAF sync for Server-mode tracking reticle + live Heatmap rendering (fixes 4Hz timeupdate stutter)
   useEffect(() => {
     if (isBrowserFramesMode) return;
     let rafId = 0;
+    const needsOverlayCanvas = viewMode === 'heatmap' || viewMode === 'ods_phase';
 
     const tickServer = () => {
       const v1 = origRef.current;
@@ -319,40 +453,48 @@ export function ComparisonPlayer({
         setCurrentTime(v1.currentTime);
       }
 
-      if (viewMode === 'heatmap' && v1 && v2 && serverHeatScratch && v1.readyState >= 2 && v2.readyState >= 2) {
+      if (needsOverlayCanvas && v1 && v2 && serverHeatScratch && v1.readyState >= 2 && v2.readyState >= 2) {
         const { w, h, ctx1, ctx2, outImg } = serverHeatScratch;
         ctx1.drawImage(v1, 0, 0, w, h);
         ctx2.drawImage(v2, 0, 0, w, h);
         const d1 = ctx1.getImageData(0, 0, w, h).data;
         const d2 = ctx2.getImageData(0, 0, w, h).data;
         const o = outImg.data;
-        for (let i = 0; i < d1.length; i += 4) {
-          const gray = 0.299 * d1[i] + 0.587 * d1[i + 1] + 0.114 * d1[i + 2];
-          const diff = Math.hypot(d2[i] - d1[i], d2[i + 1] - d1[i + 1], d2[i + 2] - d1[i + 2]);
-          const activity = Math.min(1, diff / 42);
-          const [hr, hg, hb] = infernoColor(activity);
-          const blend = Math.min(0.88, activity * 1.15);
-          o[i] = Math.round(gray * (1 - blend) + hr * blend);
-          o[i + 1] = Math.round(gray * (1 - blend) + hg * blend);
-          o[i + 2] = Math.round(gray * (1 - blend) + hb * blend);
-          o[i + 3] = 255;
-        }
         const hCanvas = heatmapCanvasRef.current;
-        if (hCanvas) {
+        const hCtx = hCanvas?.getContext('2d');
+
+        if (hCanvas && hCtx) {
           if (hCanvas.width !== w || hCanvas.height !== h) {
             hCanvas.width = w;
             hCanvas.height = h;
           }
-          hCanvas.getContext('2d')?.putImageData(outImg, 0, 0);
+          if (viewMode === 'ods_phase') {
+            fillOdsPhasePixels(d1, d2, o);
+            hCtx.putImageData(outImg, 0, 0);
+            drawOdsQuiverArrows(d1, d2, w, h, hCtx);
+          } else {
+            for (let i = 0; i < d1.length; i += 4) {
+              const gray = 0.299 * d1[i] + 0.587 * d1[i + 1] + 0.114 * d1[i + 2];
+              const diff = Math.hypot(d2[i] - d1[i], d2[i + 1] - d1[i + 1], d2[i + 2] - d1[i + 2]);
+              const activity = Math.min(1, diff / 42);
+              const [hr, hg, hb] = infernoColor(activity);
+              const blend = Math.min(0.88, activity * 1.15);
+              o[i] = Math.round(gray * (1 - blend) + hr * blend);
+              o[i + 1] = Math.round(gray * (1 - blend) + hg * blend);
+              o[i + 2] = Math.round(gray * (1 - blend) + hb * blend);
+              o[i + 3] = 255;
+            }
+            hCtx.putImageData(outImg, 0, 0);
+          }
         }
       }
 
-      if (isPlaying || viewMode === 'heatmap') {
+      if (isPlaying || needsOverlayCanvas) {
         rafId = requestAnimationFrame(tickServer);
       }
     };
 
-    if (isPlaying || viewMode === 'heatmap') {
+    if (isPlaying || needsOverlayCanvas) {
       rafId = requestAnimationFrame(tickServer);
     }
     return () => cancelAnimationFrame(rafId);
@@ -483,6 +625,17 @@ export function ComparisonPlayer({
     }
   };
 
+  const triggerDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
   const handleBrowserDownload = async () => {
     if (!magnifiedFrames || isExporting) return;
     setIsExporting(true);
@@ -492,16 +645,9 @@ export function ComparisonPlayer({
         magnifiedFrames,
         fWidth,
         fHeight,
-        effectiveFps,
+        playFps,
       );
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${video.video_id}_magnified.${extension}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      triggerDownload(blob, `${video.video_id}_magnified.${extension}`);
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Failed to export video.');
     } finally {
@@ -509,10 +655,37 @@ export function ComparisonPlayer({
     }
   };
 
+  const handleBrowserAnnotatedDownload = async () => {
+    if (!magnifiedFrames || isExportingAnnotated) return;
+    setIsExportingAnnotated(true);
+    setExportError(null);
+    try {
+      const { blob, extension } = await exportAnnotatedFramesToVideoBlob(
+        magnifiedFrames,
+        fWidth,
+        fHeight,
+        playFps,
+        metrics,
+        [video.width, video.height],
+      );
+      triggerDownload(blob, `${video.video_id}_annotated.${extension}`);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to export annotated video.');
+    } finally {
+      setIsExportingAnnotated(false);
+    }
+  };
+
   const effectiveDuration = Math.max(
     0.1,
     isBrowserFramesMode ? canvasDuration : duration || video.duration_seconds || 1,
   );
+  const chartTime =
+    effectiveDuration > 0
+      ? (currentTime / effectiveDuration) *
+        (totalFrames > 0 ? totalFrames / effectiveSignalFps : effectiveDuration)
+      : currentTime;
+
   const activeServerBox =
     !isBrowserFramesMode && showTrackBox && trackedBoxes
       ? trackedBoxes[Math.min(currentFrameIdx, trackedBoxes.length - 1)]
@@ -542,6 +715,9 @@ export function ComparisonPlayer({
     </svg>
   );
 
+  const qualityScore = metrics?.quality_score ?? null;
+  const qualityWarnings = metrics?.quality_warnings ?? [];
+
   return (
     <section
       aria-label="Synchronized comparison player"
@@ -554,7 +730,7 @@ export function ComparisonPlayer({
             Original vs. Magnified
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Synchronized playback with side-by-side, split-screen wipe, or activity heatmap.
+            Synchronized comparison with Wipe, Activity Heatmap, and ODS Phase Quiver views.
           </p>
         </div>
 
@@ -575,7 +751,7 @@ export function ComparisonPlayer({
             </button>
           )}
 
-          <div className="inline-flex rounded-xl bg-[var(--bg-surface-muted)] p-1">
+          <div className="inline-flex flex-wrap rounded-xl bg-[var(--bg-surface-muted)] p-1">
             <button
               type="button"
               onClick={() => setViewMode('side_by_side')}
@@ -615,27 +791,56 @@ export function ComparisonPlayer({
               <Flame className="h-3.5 w-3.5" aria-hidden="true" />
               Heatmap
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('ods_phase')}
+              aria-pressed={viewMode === 'ods_phase'}
+              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                viewMode === 'ods_phase'
+                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Waves className="h-3.5 w-3.5" aria-hidden="true" />
+              ODS Phase
+            </button>
           </div>
 
           {isBrowserFramesMode ? (
-            <button
-              type="button"
-              onClick={handleBrowserDownload}
-              disabled={isExporting}
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent-color)] px-3.5 py-2 text-xs font-semibold text-[var(--accent-text)] shadow-xs transition hover:bg-[var(--accent-hover)] disabled:cursor-wait disabled:opacity-70"
-            >
-              {isExporting ? (
-                <>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleBrowserDownload}
+                disabled={isExporting}
+                className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--accent-color)] px-3 py-2 text-xs font-semibold text-[var(--accent-text)] shadow-xs transition hover:bg-[var(--accent-hover)] disabled:cursor-wait disabled:opacity-70"
+              >
+                {isExporting ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Exporting...
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    MP4
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleBrowserAnnotatedDownload}
+                disabled={isExportingAnnotated}
+                title="Download MP4 with waveform, Hz/BPM bar, and sensor pins burned in"
+                className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] disabled:cursor-wait disabled:opacity-70"
+              >
+                {isExportingAnnotated ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  Exporting...
-                </>
-              ) : (
-                <>
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Download MP4
-                </>
-              )}
-            </button>
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+                )}
+                Annotated
+              </button>
+            </div>
           ) : (
             resultUrl && (
               <a
@@ -813,7 +1018,7 @@ export function ComparisonPlayer({
           </div>
         </div>
       ) : (
-        /* Activity Heatmap View */
+        /* Activity Heatmap OR ODS Phase View */
         <div className="flex flex-col gap-2">
           <div
             style={{ aspectRatio: `${fWidth} / ${fHeight}` }}
@@ -850,7 +1055,9 @@ export function ComparisonPlayer({
             />
             {!isBrowserFramesMode && activeServerBox && renderServerTrackingSvg(activeServerBox)}
             <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-black/75 px-2.5 py-1 text-[11px] font-semibold text-white">
-              Activity Heatmap (|Magnified &minus; Original|)
+              {viewMode === 'ods_phase'
+                ? 'ODS Signed Phase (Cyan = +Phase, Magenta = −Phase) & Quiver'
+                : 'Activity Heatmap (|Magnified − Original|)'}
             </span>
           </div>
         </div>
@@ -927,10 +1134,10 @@ export function ComparisonPlayer({
 
       {/* Metrics Summary */}
       {metrics && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 px-3.5 py-2.5">
             <span className="text-[11px] font-medium text-[var(--text-muted)] uppercase">
-              Processed Resolution
+              Resolution
             </span>
             <p className="mt-0.5 font-mono text-sm font-semibold text-[var(--text-primary)]">
               {metrics.processed_width} &times; {metrics.processed_height}
@@ -949,9 +1156,7 @@ export function ComparisonPlayer({
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 px-3.5 py-2.5">
             <span className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] uppercase">
               <Gauge className="h-3.5 w-3.5" aria-hidden="true" />
-              {metrics.stabilization_scope === 'roi'
-                ? 'Target Jitter (ROI MSE)'
-                : 'Camera Shake (MSE)'}
+              {metrics.stabilization_scope === 'roi' ? 'Target Jitter' : 'Camera Shake'}
             </span>
             {metrics.stabilization_mse_before !== null &&
             metrics.stabilization_mse_after !== null ? (
@@ -959,27 +1164,88 @@ export function ComparisonPlayer({
                 {metrics.stabilization_mse_before.toFixed(1)} &rarr;{' '}
                 {metrics.stabilization_mse_after.toFixed(1)}
                 {metrics.stabilization_reduction_pct !== null && (
-                  <span className="ml-1.5 text-xs text-[var(--success-text)]">
+                  <span className="ml-1 text-xs text-[var(--success-text)]">
                     (-{metrics.stabilization_reduction_pct.toFixed(1)}%)
                   </span>
                 )}
               </p>
             ) : (
               <p className="mt-0.5 text-sm font-medium text-[var(--text-secondary)]">
-                Stabilization bypassed
+                Bypassed
               </p>
             )}
+          </div>
+
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 px-3.5 py-2.5">
+            <span className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] uppercase">
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              Clip Quality
+            </span>
+            <p className="mt-0.5 flex items-center gap-1.5 font-mono text-sm font-semibold text-[var(--text-primary)]">
+              {qualityScore !== null ? (
+                <>
+                  <span
+                    className={
+                      qualityScore >= 80
+                        ? 'text-[var(--success-text)]'
+                        : 'text-[var(--warning-text)]'
+                    }
+                  >
+                    {qualityScore}/100
+                  </span>
+                  {metrics.flagged_frames && metrics.flagged_frames.length > 0 && (
+                    <span className="font-sans text-[11px] font-normal text-[var(--text-muted)]">
+                      ({metrics.flagged_frames.length} fixed)
+                    </span>
+                  )}
+                </>
+              ) : (
+                'Clean'
+              )}
+            </p>
           </div>
         </div>
       )}
 
-      {/* Waveform & FFT Spectrum + BPM Readout */}
+      {/* Clip Quality Diagnostics Banner */}
+      {qualityWarnings.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {qualityWarnings.map((w, i) => (
+            <div
+              key={`${w.code}-${i}`}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                w.severity === 'warning'
+                  ? 'border-[var(--warning-border)] bg-[var(--warning-bg)] text-[var(--warning-text)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {w.severity === 'warning' ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{w.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {qualityWarnings.length === 0 && metrics?.quality_score !== undefined && (
+        <div className="inline-flex w-fit items-center gap-1.5 rounded-lg border border-[var(--success-border)] bg-[var(--success-bg)] px-2.5 py-1 text-xs font-medium text-[var(--success-text)]">
+          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+          Clean capture: steady lighting &amp; sharp frames across clip.
+        </div>
+      )}
+
+      {/* Waveform, Virtual Sensors, FFT Spectrum & STFT Spectrogram */}
       {metrics?.signal_analysis && (
         <SignalChart
           analysis={metrics.signal_analysis}
-          currentTime={currentTime}
+          currentTime={chartTime}
           fLow={fLow}
           fHigh={fHigh}
+          onExportCsv={onExportCsv}
+          onExportJson={onExportJson}
         />
       )}
     </section>

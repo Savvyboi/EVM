@@ -115,6 +115,23 @@ def test_upload_endpoint_and_nyquist_validation(tmp_path: Path):
     )
     assert bad_resp.status_code == 422
 
+    # Slow-mo capture_fps_override=120 allows 30 Hz bandpass (< 60 Hz Nyquist)
+    slowmo_resp = client.post(
+        f"/api/process/{video_id}",
+        json={
+            "mode": "motion",
+            "motion_algorithm": "acceleration",
+            "f_low": 10.0,
+            "f_high": 30.0,
+            "capture_fps_override": 120.0,
+            "stabilize": False,
+        },
+    )
+    assert slowmo_resp.status_code == 200
+    slowmo_job = _poll_until_done(slowmo_resp.json()["job_id"])
+    assert slowmo_job["status"] == "completed"
+    assert slowmo_job["metrics"]["effective_fps"] == 120.0
+
 
 def test_moving_arm_synthetic_demo_and_object_track_api(tmp_path: Path):
     demo_resp = client.post("/api/demo/synthetic", json={"signal_type": "moving_arm"})

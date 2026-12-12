@@ -8,12 +8,20 @@
  *   ROI crop & moving-object tracking, and Signal Spectrum / BPM analysis
  */
 
-import type { EVMParams, JobMetrics, SignalSpectrum } from '../api/client';
+import type {
+  EVMParams,
+  JobMetrics,
+  ProbeSignal,
+  QualityWarning,
+  SignalSpectrum,
+  SpectrogramData,
+} from '../api/client';
 import {
   buildForegroundWeights,
   computeMotionMseFloat3,
   computeObjectTransforms,
   computeRigidTransforms,
+  correctRollingShutterStripsFloat3,
   refineNonRigidRoiFloat3,
   smoothTransformsBandSplit,
   unwarpFloat3Frames,
@@ -839,6 +847,88 @@ function applyTemporalFilterInPlace(
   return butterworthBandpassVolumeInPlace(frames, fps, fLow, fHigh);
 }
 
+export function accelerationTemporalFilterInPlace(
+  frames: Float32Array[],
+  fps: number,
+  fLow: number,
+  fHigh: number,
+): Float32Array[] {
+  const nFrames = frames.length;
+  const nElems = frames[0]?.length ?? 0;
+  if (nFrames < 5 || nElems === 0 || fps <= 0) {
+    for (let t = 0; t < nFrames; t++) frames[t].fill(0);
+    return frames;
+  }
+
+  const fMid = Math.sqrt(Math.max(1e-4, fLow) * Math.max(1e-4, fHigh));
+  const sigmaT = Math.min(6.0, Math.max(0.9, (Math.SQRT2 * fps) / (2 * Math.PI * fMid)));
+  const halfK = Math.min(Math.max(2, Math.floor(nFrames / 2) - 1), Math.max(3, Math.ceil(3 * sigmaT)));
+  const kLen = 2 * halfK + 1;
+  const kernel = new Float64Array(kLen);
+  const sigma2 = sigmaT * sigmaT;
+
+  let kMean = 0;
+  for (let i = 0; i < kLen; i++) {
+    const k = i - halfK;
+    const g2 = ((k * k) / (sigma2 * sigma2) - 1 / sigma2) * Math.exp((-0.5 * k * k) / sigma2);
+    kernel[i] = g2;
+    kMean += g2;
+  }
+  kMean /= kLen;
+
+  const omegaMid = (2 * Math.PI * fMid) / fps;
+  let resp = 0;
+  for (let i = 0; i < kLen; i++) {
+    kernel[i] -= kMean;
+    resp += kernel[i] * Math.cos(omegaMid * (i - halfK));
+  }
+  if (Math.abs(resp) < 1e-8) {
+    for (let t = 0; t < nFrames; t++) frames[t].fill(0);
+    return frames;
+  }
+  const kern32 = new Float32Array(kLen);
+  for (let i = 0; i < kLen; i++) {
+    kern32[i] = kernel[i] / resp;
+  }
+
+  const tileSize = 256;
+  const tileBuf = new Float32Array(tileSize * nFrames);
+  const convTmp = new Float32Array(nFrames);
+
+  for (let start = 0; start < nElems; start += tileSize) {
+    const count = Math.min(tileSize, nElems - start);
+    for (let t = 0; t < nFrames; t++) {
+      const fr = frames[t];
+      for (let c = 0; c < count; c++) {
+        tileBuf[c * nFrames + t] = fr[start + c];
+      }
+    }
+
+    for (let c = 0; c < count; c++) {
+      const rowOff = c * nFrames;
+      for (let t = 0; t < nFrames; t++) {
+        let acc = 0;
+        for (let i = 0; i < kLen; i++) {
+          const idx = reflectIdx(t + i - halfK, nFrames);
+          acc += tileBuf[rowOff + idx] * kern32[i];
+        }
+        convTmp[t] = acc;
+      }
+      for (let t = 0; t < nFrames; t++) {
+        tileBuf[rowOff + t] = convTmp[t];
+      }
+    }
+
+    for (let t = 0; t < nFrames; t++) {
+      const fr = frames[t];
+      for (let c = 0; c < count; c++) {
+        fr[start + c] = tileBuf[c * nFrames + t];
+      }
+    }
+  }
+  return frames;
+}
+
 // ---------- Riesz Phase-Based Motion Magnification (Wadhwa et al., 2014) ----------
 
 function computeRieszPair(img: Float32Array, w: number, h: number): { r1: Float32Array; r2: Float32Array } {
@@ -1003,17 +1093,46 @@ function computeRieszMotionDeltaYiq(
     applyTemporalFilterInPlace(psi1Vol, fps, params.f_low, params.f_high, params.filter_type);
     applyTemporalFilterInPlace(psi2Vol, fps, params.f_low, params.f_high, params.filter_type);
 
+    let ampSum = 0;
+    let ampCnt = 0;
+    for (let t = 0; t < nFrames; t++) {
+      const a = ampArr[t];
+      for (let p = 0; p < nPix; p += 4) {
+        ampSum += a[p];
+        ampCnt++;
+      }
+    }
+    const avgAmp = ampCnt > 0 ? ampSum / ampCnt : 0.05;
+    const noiseFloorSq = Math.pow(Math.min(0.015, Math.max(0.003, avgAmp * 0.15)), 2);
+    const useNoiseGate = params.deblock_denoise !== false;
+    const hasAxis = params.motion_axis_deg !== undefined && params.motion_axis_deg !== null;
+    const axisRad = hasAxis ? ((params.motion_axis_deg as number) * Math.PI) / 180 : 0;
+    const cosAx = Math.cos(axisRad);
+    const sinAx = Math.sin(axisRad);
+
     const maxPhaseShift = 2.5;
     for (let t = 0; t < nFrames; t++) {
       const d1Smooth = smoothWeighted3x3(psi1Vol[t], ampArr[t], lw, lh);
       const d2Smooth = smoothWeighted3x3(psi2Vol[t], ampArr[t], lw, lh);
       const img = lvlFrames[t];
+      const amp = ampArr[t];
       const r1 = r1Arr[t];
       const r2 = r2Arr[t];
 
       for (let p = 0; p < nPix; p++) {
         let d1 = d1Smooth[p] * alphaEff;
         let d2 = d2Smooth[p] * alphaEff;
+        if (useNoiseGate) {
+          const a2 = amp[p] * amp[p];
+          const gate = a2 / (a2 + noiseFloorSq + 1e-8);
+          d1 *= gate;
+          d2 *= gate;
+        }
+        if (hasAxis) {
+          const proj = d1 * cosAx + d2 * sinAx;
+          d1 = proj * cosAx;
+          d2 = proj * sinAx;
+        }
         let mag = Math.hypot(d1, d2);
         if (mag > maxPhaseShift) {
           const clampScale = maxPhaseShift / mag;
@@ -1233,15 +1352,889 @@ function computeLinearMotionDeltaYiq(
   return deltaYiq;
 }
 
+function computeAccelerationDeltaYiq(
+  framesYiq: Float32Array[],
+  width: number,
+  height: number,
+  fps: number,
+  params: EVMParams,
+): Float32Array[] {
+  const nFrames = framesYiq.length;
+  const levels = clampPyramidLevels(height, width, params.pyramid_levels);
+
+  const firstPyr = buildLaplacianPyramid(framesYiq[0], width, height, levels);
+  const effLevels = firstPyr.length;
+  const levelShapes = firstPyr.map((l) => ({ width: l.width, height: l.height }));
+
+  const pyrVolumes: Float32Array[][] = Array.from({ length: effLevels }, () => new Array(nFrames));
+  for (let l = 0; l < effLevels; l++) {
+    pyrVolumes[l][0] = firstPyr[l].data;
+  }
+  for (let t = 1; t < nFrames; t++) {
+    const pyrT = buildLaplacianPyramid(framesYiq[t], width, height, effLevels);
+    for (let l = 0; l < effLevels; l++) {
+      pyrVolumes[l][t] = pyrT[l].data;
+    }
+  }
+
+  const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, params.alpha)));
+  const lambdaMax = Math.hypot(width, height) / 3.0;
+
+  for (let l = 0; l < effLevels - 1; l++) {
+    const stepFromCoarsest = effLevels - 2 - l;
+    const lambdaL = lambdaMax / Math.pow(2, stepFromCoarsest);
+    const alphaEff = Math.min(
+      params.alpha,
+      Math.max(0, lambdaL / (8.0 * Math.max(1e-6, deltaParam)) - 1.0),
+    );
+
+    if (alphaEff <= 1e-6) {
+      for (let t = 0; t < nFrames; t++) pyrVolumes[l][t].fill(0);
+    } else {
+      accelerationTemporalFilterInPlace(pyrVolumes[l], fps, params.f_low, params.f_high);
+      const chromScale = alphaEff * params.chrom_attenuation;
+      for (let t = 0; t < nFrames; t++) {
+        const arr = pyrVolumes[l][t];
+        for (let i = 0; i < arr.length; i += 3) {
+          arr[i] = Math.max(-0.45, Math.min(0.45, arr[i] * alphaEff));
+          arr[i + 1] = Math.max(-0.45, Math.min(0.45, arr[i + 1] * chromScale));
+          arr[i + 2] = Math.max(-0.45, Math.min(0.45, arr[i + 2] * chromScale));
+        }
+      }
+    }
+  }
+
+  for (let t = 0; t < nFrames; t++) pyrVolumes[effLevels - 1][t].fill(0);
+
+  const deltaYiq: Float32Array[] = new Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    const framePyr: PyramidLevel[] = pyrVolumes.map((vol, l) => ({
+      data: vol[t],
+      width: levelShapes[l].width,
+      height: levelShapes[l].height,
+    }));
+    deltaYiq[t] = collapseLaplacianPyramid(framePyr);
+  }
+  return deltaYiq;
+}
+
+function deblockFloat3Yiq(
+  framesYiq: Float32Array[],
+  width: number,
+  height: number,
+): Float32Array[] {
+  const sigmaInv2 = 1 / (2 * 0.045 * 0.045);
+  return framesYiq.map((src) => {
+    const out = new Float32Array(src);
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const cIdx = (y * width + x) * 3;
+        const yc = src[cIdx];
+        let sumY = 0;
+        let sumW = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const rOff = (y + dy) * width;
+          for (let dx = -1; dx <= 1; dx++) {
+            const idx = (rOff + x + dx) * 3;
+            const yv = src[idx];
+            const diff = yv - yc;
+            const sw = dx === 0 && dy === 0 ? 1.0 : dx === 0 || dy === 0 ? 0.65 : 0.4;
+            const w = sw * Math.exp(-(diff * diff) * sigmaInv2);
+            sumY += yv * w;
+            sumW += w;
+          }
+        }
+        out[cIdx] = sumY / Math.max(1e-6, sumW);
+      }
+    }
+    return out;
+  });
+}
+
+function medianSorted(sorted: Float64Array): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  const mid = n >> 1;
+  return n % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+function medianOf(arr: Float64Array): number {
+  const copy = new Float64Array(arr);
+  copy.sort();
+  return medianSorted(copy);
+}
+
+function analyzeAndCleanFramesFloat3(
+  fullFramesRgbF3: Float32Array[],
+  width: number,
+  height: number,
+  roi: [number, number, number, number] | null,
+  fps: number,
+  refIdx: number,
+  mseBefore: number | null,
+  mseAfter: number | null,
+  reductionPct: number | null,
+  params: EVMParams,
+): {
+  cleanedFramesRgbF3: Float32Array[];
+  frameEnvelope: Float32Array;
+  qualityScore: number;
+  flaggedFrames: number[];
+  warnings: QualityWarning[];
+} {
+  const nFrames = fullFramesRgbF3.length;
+  const frameEnvelope = new Float32Array(nFrames).fill(1);
+  const warnings: QualityWarning[] = [];
+
+  if (nFrames < 3) {
+    return {
+      cleanedFramesRgbF3: fullFramesRgbF3.map((f) => new Float32Array(f)),
+      frameEnvelope,
+      qualityScore: 100,
+      flaggedFrames: [],
+      warnings,
+    };
+  }
+
+  const rx = roi ? roi[0] : Math.floor(width * 0.25);
+  const ry = roi ? roi[1] : Math.floor(height * 0.25);
+  const rw = roi ? roi[2] : Math.max(4, Math.floor(width * 0.5));
+  const rh = roi ? roi[3] : Math.max(4, Math.floor(height * 0.5));
+
+  const lumaMeans = new Float64Array(nFrames);
+  const sharpness = new Float64Array(nFrames);
+  const residuals = new Float64Array(nFrames);
+
+  let prevGray: Float32Array | null = null;
+  const evalW = Math.max(1, rw);
+  const evalH = Math.max(1, rh);
+  const grayScratch = new Float32Array(evalW * evalH);
+
+  for (let t = 0; t < nFrames; t++) {
+    const fr = fullFramesRgbF3[t];
+    let lSum = 0;
+    for (let ly = 0; ly < evalH; ly++) {
+      const fy = Math.min(height - 1, ry + ly);
+      const rowOff = fy * width;
+      for (let lx = 0; lx < evalW; lx++) {
+        const fx = Math.min(width - 1, rx + lx);
+        const o = (rowOff + fx) * 3;
+        const g = 0.299 * fr[o] + 0.587 * fr[o + 1] + 0.114 * fr[o + 2];
+        grayScratch[ly * evalW + lx] = g;
+        lSum += g;
+      }
+    }
+    lumaMeans[t] = lSum / (evalW * evalH);
+
+    // Laplacian variance for sharpness
+    let lapSum = 0;
+    let lapSqSum = 0;
+    let lapCnt = 0;
+    for (let ly = 1; ly < evalH - 1; ly += 2) {
+      for (let lx = 1; lx < evalW - 1; lx += 2) {
+        const idx = ly * evalW + lx;
+        const lap =
+          grayScratch[idx - evalW] +
+          grayScratch[idx + evalW] +
+          grayScratch[idx - 1] +
+          grayScratch[idx + 1] -
+          4 * grayScratch[idx];
+        lapSum += lap;
+        lapSqSum += lap * lap;
+        lapCnt++;
+      }
+    }
+    if (lapCnt > 0) {
+      const meanLap = lapSum / lapCnt;
+      sharpness[t] = Math.max(0, lapSqSum / lapCnt - meanLap * meanLap);
+    }
+
+    if (prevGray) {
+      let madDiff = 0;
+      for (let i = 0; i < grayScratch.length; i++) {
+        madDiff += Math.abs(grayScratch[i] - prevGray[i]);
+      }
+      residuals[t] = madDiff / grayScratch.length;
+    } else {
+      prevGray = new Float32Array(grayScratch.length);
+    }
+    prevGray.set(grayScratch);
+  }
+  if (nFrames > 1) residuals[0] = residuals[1];
+
+  const medSharp = medianOf(sharpness);
+  const medRes = medianOf(residuals);
+  const madRes = medianOf(residuals.map((v) => Math.abs(v - medRes)));
+  const medLuma = medianOf(lumaMeans);
+  const madLuma = medianOf(lumaMeans.map((v) => Math.abs(v - medLuma)));
+
+  const resThresh = medRes + Math.max(0.06, 5.0 * madRes);
+  const lumaThresh = Math.max(0.10, 5.0 * madLuma);
+  const sharpThresh = medSharp > 1e-6 ? medSharp * 0.4 : -1;
+
+  const flagged = new Uint8Array(nFrames);
+  let lumaJumpCount = 0;
+  for (let t = 0; t < nFrames; t++) {
+    if (t === refIdx) continue;
+    const isBlur = sharpThresh > 0 && sharpness[t] < sharpThresh;
+    const isSpike = residuals[t] > resThresh;
+    const isLumaJump = Math.abs(lumaMeans[t] - medLuma) > lumaThresh;
+    if (isLumaJump) lumaJumpCount++;
+    if (isBlur || isSpike || isLumaJump) {
+      flagged[t] = 1;
+    }
+  }
+
+  let flaggedCount = 0;
+  for (let t = 0; t < nFrames; t++) flaggedCount += flagged[t];
+  const maxAllowed = Math.max(1, Math.floor(0.35 * nFrames));
+  if (flaggedCount > maxAllowed) {
+    const scored = Array.from({ length: nFrames }, (_, t) => ({
+      t,
+      s:
+        t === refIdx
+          ? -1e9
+          : Math.max(
+              (residuals[t] - medRes) / Math.max(1e-4, madRes),
+              (medSharp - sharpness[t]) / Math.max(1e-5, medSharp),
+            ),
+    }));
+    scored.sort((a, b) => b.s - a.s);
+    flagged.fill(0);
+    for (let i = 0; i < maxAllowed; i++) {
+      if (scored[i].t !== refIdx && scored[i].s > 1) flagged[scored[i].t] = 1;
+    }
+  }
+
+  const flaggedFrames: number[] = [];
+  for (let t = 0; t < nFrames; t++) {
+    if (flagged[t]) flaggedFrames.push(t);
+  }
+
+  const cleanedFramesRgbF3 = fullFramesRgbF3.map((f) => new Float32Array(f));
+  const rejectOutliers = params.reject_outlier_frames !== false;
+
+  if (rejectOutliers && flaggedFrames.length > 0) {
+    let t = 0;
+    while (t < nFrames) {
+      if (!flagged[t]) {
+        t++;
+        continue;
+      }
+      const start = t;
+      while (t < nFrames && flagged[t]) t++;
+      const end = t - 1;
+      const runLen = end - start + 1;
+      const left = start > 0 && !flagged[start - 1] ? start - 1 : -1;
+      const right = end + 1 < nFrames && !flagged[end + 1] ? end + 1 : -1;
+
+      if (runLen <= 3 && left >= 0 && right >= 0) {
+        const fL = fullFramesRgbF3[left];
+        const fR = fullFramesRgbF3[right];
+        for (let k = start; k <= end; k++) {
+          const wr = (k - left) / (right - left);
+          const wl = 1 - wr;
+          const dst = cleanedFramesRgbF3[k];
+          for (let i = 0; i < dst.length; i++) {
+            dst[i] = wl * fL[i] + wr * fR[i];
+          }
+        }
+      } else if (runLen <= 3 && (left >= 0 || right >= 0)) {
+        const src = fullFramesRgbF3[left >= 0 ? left : right];
+        for (let k = start; k <= end; k++) {
+          cleanedFramesRgbF3[k].set(src);
+        }
+      }
+    }
+
+    for (const idx of flaggedFrames) {
+      frameEnvelope[idx] = 0;
+      if (idx - 1 >= 0) frameEnvelope[idx - 1] = Math.min(frameEnvelope[idx - 1], 0.45);
+      if (idx + 1 < nFrames) frameEnvelope[idx + 1] = Math.min(frameEnvelope[idx + 1], 0.45);
+    }
+  }
+
+  let score = 100;
+  if (medLuma < 0.16) {
+    score -= 14;
+    warnings.push({
+      severity: 'warning',
+      code: 'low_light',
+      message: 'Clip is dark — sensor noise may amplify; increase light or enable Torch.',
+    });
+  }
+  if (flaggedFrames.length > 0) {
+    score -= Math.min(28, 6 * flaggedFrames.length);
+    warnings.push({
+      severity: 'warning',
+      code: 'outlier_frames',
+      message: `Detected ${flaggedFrames.length} blurred/glitched frame(s) (interpolated & gated).`,
+    });
+  }
+  if (lumaJumpCount >= 2 || madLuma > 0.035) {
+    score -= 10;
+    warnings.push({
+      severity: 'info',
+      code: 'exposure_flicker',
+      message: 'Auto-exposure or lighting flicker detected across clip.',
+    });
+  }
+  if (params.stabilize && mseBefore !== null && mseAfter !== null) {
+    if (mseBefore > 300) {
+      score -= 8;
+      warnings.push({
+        severity: 'info',
+        code: 'high_shake',
+        message: 'Strong camera/target shake detected; stabilization worked hard.',
+      });
+    }
+    if (reductionPct !== null && reductionPct < 45 && mseAfter > 30) {
+      score -= 16;
+      warnings.push({
+        severity: 'warning',
+        code: 'tracking_slip',
+        message:
+          'Stabilization reduction is low (<45%); try another Anchor Frame or Acceleration mode.',
+      });
+    }
+  }
+  if (params.f_high >= 0.42 * fps) {
+    score -= 6;
+    warnings.push({
+      severity: 'info',
+      code: 'nyquist_near',
+      message: `High Hz (${params.f_high.toFixed(1)} Hz) is near Nyquist (${(0.5 * fps).toFixed(1)} Hz).`,
+    });
+  }
+
+  return {
+    cleanedFramesRgbF3,
+    frameEnvelope,
+    qualityScore: Math.max(15, Math.min(100, Math.round(score))),
+    flaggedFrames,
+    warnings,
+  };
+}
+
+function computeSkinMaskRgbFloat3(rgbFrame: Float32Array, width: number, height: number): {
+  mask: Uint8Array;
+  pct: number;
+} {
+  const nPix = width * height;
+  const mask = new Uint8Array(nPix);
+  let skinCount = 0;
+  for (let p = 0; p < nPix; p++) {
+    const o = p * 3;
+    const r = Math.min(255, Math.max(0, rgbFrame[o] * 255));
+    const g = Math.min(255, Math.max(0, rgbFrame[o + 1] * 255));
+    const b = Math.min(255, Math.max(0, rgbFrame[o + 2] * 255));
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    if (y > 30 && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173) {
+      mask[p] = 1;
+      skinCount++;
+    }
+  }
+  return { mask, pct: nPix > 0 ? (skinCount / nPix) * 100 : 0 };
+}
+
+function extractRppg1D(
+  meanR: Float64Array,
+  meanG: Float64Array,
+  meanB: Float64Array,
+  fps: number,
+  method: 'pos' | 'chrom' | 'yiq',
+): Float64Array {
+  const n = meanR.length;
+  const out = new Float64Array(n);
+  if (n < 4) return out;
+
+  if (method === 'yiq') {
+    for (let t = 0; t < n; t++) {
+      out[t] = 0.596 * meanR[t] - 0.274 * meanG[t] - 0.322 * meanB[t];
+    }
+    return out;
+  }
+
+  const winLen = Math.max(8, Math.min(n, Math.round(1.6 * fps)));
+  const counts = new Float64Array(n);
+  const s1 = new Float64Array(winLen);
+  const s2 = new Float64Array(winLen);
+
+  for (let start = 0; start <= Math.max(0, n - winLen); start++) {
+    const end = Math.min(n, start + winLen);
+    const len = end - start;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    for (let k = 0; k < len; k++) {
+      sumR += meanR[start + k];
+      sumG += meanG[start + k];
+      sumB += meanB[start + k];
+    }
+    const avgR = Math.max(1e-6, sumR / len);
+    const avgG = Math.max(1e-6, sumG / len);
+    const avgB = Math.max(1e-6, sumB / len);
+
+    let m1 = 0;
+    let m2 = 0;
+    for (let k = 0; k < len; k++) {
+      const rn = meanR[start + k] / avgR - 1;
+      const gn = meanG[start + k] / avgG - 1;
+      const bn = meanB[start + k] / avgB - 1;
+      if (method === 'pos') {
+        s1[k] = gn - bn;
+        s2[k] = gn + bn - 2 * rn;
+      } else {
+        s1[k] = 3 * rn - 2 * gn;
+        s2[k] = 1.5 * rn + gn - 1.5 * bn;
+      }
+      m1 += s1[k];
+      m2 += s2[k];
+    }
+    m1 /= len;
+    m2 /= len;
+    let v1 = 0;
+    let v2 = 0;
+    for (let k = 0; k < len; k++) {
+      const d1 = s1[k] - m1;
+      const d2 = s2[k] - m2;
+      v1 += d1 * d1;
+      v2 += d2 * d2;
+    }
+    const std1 = Math.sqrt(v1 / len);
+    const std2 = Math.sqrt(v2 / len);
+
+    let meanP = 0;
+    const pArr = new Float64Array(len);
+    for (let k = 0; k < len; k++) {
+      let val: number;
+      if (method === 'pos') {
+        if (std1 <= 0.05 * std2 && std2 > 1e-7) {
+          val = -s2[k];
+        } else if (std2 > 1e-8) {
+          val = s1[k] + (std1 / std2) * s2[k];
+        } else {
+          val = s1[k];
+        }
+      } else {
+        const alphaP = std2 > 1e-8 ? std1 / std2 : 0;
+        val = s1[k] - alphaP * s2[k];
+      }
+      pArr[k] = val;
+      meanP += val;
+    }
+    meanP /= len;
+
+    for (let k = 0; k < len; k++) {
+      const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * k) / Math.max(1, len - 1));
+      out[start + k] += (pArr[k] - meanP) * w;
+      counts[start + k] += w;
+    }
+  }
+
+  for (let t = 0; t < n; t++) {
+    out[t] /= Math.max(1, counts[t]);
+  }
+  return out;
+}
+
+function computeStftSpectrogram(
+  waveform: number[],
+  fps: number,
+  fHigh: number,
+  maxFreqShow: number,
+): SpectrogramData | null {
+  const n = waveform.length;
+  if (n < 12 || fps <= 0) return null;
+
+  let winLen = Math.max(12, Math.min(n, Math.round(1.25 * fps)));
+  if (winLen % 2 === 1 && winLen > 12) winLen--;
+  const nCols = Math.min(32, Math.max(8, Math.floor(n / 2)));
+  const starts: number[] = [];
+  if (n <= winLen) {
+    starts.push(0);
+  } else {
+    for (let i = 0; i < nCols; i++) {
+      starts.push(Math.round((i * (n - winLen)) / Math.max(1, nCols - 1)));
+    }
+  }
+
+  let nFft = 128;
+  while (nFft < winLen * 2) nFft <<= 1;
+  const fLimit = Math.min(maxFreqShow, Math.max(fHigh * 1.4, 6.0));
+  const freqIndices: number[] = [];
+  const freqs: number[] = [];
+  for (let k = 1; k <= nFft / 2; k++) {
+    const f = (k * fps) / nFft;
+    if (f > fLimit) break;
+    freqIndices.push(k);
+    freqs.push(Number(f.toFixed(3)));
+  }
+  if (freqs.length === 0) return null;
+
+  const hann = new Float64Array(winLen);
+  for (let i = 0; i < winLen; i++) {
+    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, winLen - 1)));
+  }
+
+  const re = new Float64Array(nFft);
+  const im = new Float64Array(nFft);
+  const cols: number[][] = [];
+  const times: number[] = [];
+  let maxPower = 1e-12;
+
+  for (const s of starts) {
+    let segMean = 0;
+    for (let i = 0; i < winLen; i++) segMean += waveform[s + i];
+    segMean /= winLen;
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < winLen; i++) {
+      re[i] = (waveform[s + i] - segMean) * hann[i];
+    }
+    fftRadix2(re, im, false);
+    const col = freqIndices.map((k) => {
+      const m = Math.hypot(re[k], im[k]);
+      if (m > maxPower) maxPower = m;
+      return m;
+    });
+    cols.push(col);
+    times.push(Number(((s + 0.5 * (winLen - 1)) / fps).toFixed(3)));
+  }
+
+  const power: number[][] = freqIndices.map((_, fIdx) =>
+    cols.map((col) => Number((col[fIdx] / maxPower).toFixed(4))),
+  );
+  return { times, freqs, power };
+}
+
+const PROBE_COLORS = ['#3b82f6', '#f59e0b', '#10b981', '#ec4899', '#8b5cf6', '#06b6d4'];
+
+function trackProbeDisplacementLkFloat3(
+  stabRgbF3: Float32Array[],
+  width: number,
+  height: number,
+  px: number,
+  py: number,
+  refIdx: number,
+): { ux: Float64Array; uy: Float64Array } {
+  const nFrames = stabRgbF3.length;
+  const ux = new Float64Array(nFrames);
+  const uy = new Float64Array(nFrames);
+  if (nFrames < 2 || width < 15 || height < 15) return { ux, uy };
+
+  const cx = Math.min(width - 7, Math.max(6, Math.round(px)));
+  const cy = Math.min(height - 7, Math.max(6, Math.round(py)));
+  const half = 5;
+  const pW = 2 * half + 1;
+  const pLen = pW * pW;
+
+  const grays = stabRgbF3.map((fr) => {
+    const g = new Float32Array(width * height);
+    for (let p = 0; p < width * height; p++) {
+      const o = p * 3;
+      g[p] = 0.299 * fr[o] + 0.587 * fr[o + 1] + 0.114 * fr[o + 2];
+    }
+    return g;
+  });
+
+  const gRef = grays[refIdx];
+  const patchRef = new Float32Array(pLen);
+  const ixArr = new Float32Array(pLen);
+  const iyArr = new Float32Array(pLen);
+
+  let h00 = 1e-4;
+  let h01 = 0;
+  let h11 = 1e-4;
+  for (let dy = -half; dy <= half; dy++) {
+    for (let dx = -half; dx <= half; dx++) {
+      const idx = (cy + dy) * width + (cx + dx);
+      const k = (dy + half) * pW + (dx + half);
+      patchRef[k] = gRef[idx];
+      const ix = 0.5 * (gRef[idx + 1] - gRef[idx - 1]);
+      const iy = 0.5 * (gRef[idx + width] - gRef[idx - width]);
+      ixArr[k] = ix;
+      iyArr[k] = iy;
+      h00 += ix * ix;
+      h01 += ix * iy;
+      h11 += iy * iy;
+    }
+  }
+  const det = h00 * h11 - h01 * h01;
+  if (Math.abs(det) < 1e-8) return { ux, uy };
+
+  const errs = new Float32Array(pLen);
+  for (let t = 0; t < nFrames; t++) {
+    if (t === refIdx) continue;
+    const gt = grays[t];
+    let dxEst = 0;
+    let dyEst = 0;
+    for (let iter = 0; iter < 5; iter++) {
+      let sumErr = 0;
+      for (let pyOff = -half; pyOff <= half; pyOff++) {
+        for (let pxOff = -half; pxOff <= half; pxOff++) {
+          const k = (pyOff + half) * pW + (pxOff + half);
+          const wx = Math.min(width - 1.001, Math.max(0, cx + pxOff + dxEst));
+          const wy = Math.min(height - 1.001, Math.max(0, cy + pyOff + dyEst));
+          const x0 = Math.floor(wx);
+          const y0 = Math.floor(wy);
+          const fx = wx - x0;
+          const fy = wy - y0;
+          const o = y0 * width + x0;
+          const val =
+            (1 - fx) * (1 - fy) * gt[o] +
+            fx * (1 - fy) * gt[o + 1] +
+            (1 - fx) * fy * gt[o + width] +
+            fx * fy * gt[o + width + 1];
+          const e = val - patchRef[k];
+          errs[k] = e;
+          sumErr += e;
+        }
+      }
+      const meanE = sumErr / pLen;
+      let b0 = 0;
+      let b1 = 0;
+      for (let k = 0; k < pLen; k++) {
+        const e = errs[k] - meanE;
+        b0 += ixArr[k] * e;
+        b1 += iyArr[k] * e;
+      }
+      const ddx = (h11 * b0 - h01 * b1) / det;
+      const ddy = (h00 * b1 - h01 * b0) / det;
+      if (!Number.isFinite(ddx) || !Number.isFinite(ddy)) break;
+      dxEst = Math.min(6, Math.max(-6, dxEst - Math.min(1.5, Math.max(-1.5, ddx))));
+      dyEst = Math.min(6, Math.max(-6, dyEst - Math.min(1.5, Math.max(-1.5, ddy))));
+      if (Math.abs(ddx) < 1e-3 && Math.abs(ddy) < 1e-3) break;
+    }
+    ux[t] = dxEst;
+    uy[t] = dyEst;
+  }
+  return { ux, uy };
+}
+
+function computeProbeSignalsFloat3(
+  stabRgbF3: Float32Array[],
+  width: number,
+  height: number,
+  fps: number,
+  refIdx: number,
+  origSize: [number, number],
+  params: EVMParams,
+): ProbeSignal[] | null {
+  const points = params.probe_points;
+  if (!points || points.length === 0) return null;
+  const nFrames = stabRgbF3.length;
+  if (nFrames < 6) return null;
+
+  const [origW, origH] = origSize;
+  const sx = width / Math.max(1, origW);
+  const sy = height / Math.max(1, origH);
+
+  let umPerPx: number | null = null;
+  if (params.calibration && params.calibration.px_distance > 1e-3 && params.calibration.real_mm > 0) {
+    const scaledDist = params.calibration.px_distance * 0.5 * (sx + sy);
+    umPerPx = (params.calibration.real_mm * 1000) / scaledDist;
+  }
+
+  const hasAxis = params.motion_axis_deg !== undefined && params.motion_axis_deg !== null;
+  const axisRad = hasAxis ? ((params.motion_axis_deg as number) * Math.PI) / 180 : 0;
+
+  const rawSignals: Array<{
+    p: { id: string; label: string; x: number; y: number };
+    sig: Float64Array;
+  }> = [];
+
+  for (const p of points.slice(0, 6)) {
+    const px = Math.min(width - 3, Math.max(2, p.x * sx));
+    const py = Math.min(height - 3, Math.max(2, p.y * sy));
+
+    if (params.mode === 'motion') {
+      const { ux, uy } = trackProbeDisplacementLkFloat3(stabRgbF3, width, height, px, py, refIdx);
+      const uxVol = Array.from({ length: nFrames }, (_, t) => Float32Array.from([ux[t]]));
+      const uyVol = Array.from({ length: nFrames }, (_, t) => Float32Array.from([uy[t]]));
+      applyTemporalFilterInPlace(uxVol, fps, params.f_low, params.f_high, params.filter_type);
+      applyTemporalFilterInPlace(uyVol, fps, params.f_low, params.f_high, params.filter_type);
+
+      let thetaProj = axisRad;
+      if (!hasAxis) {
+        let cxx = 0;
+        let cyy = 0;
+        let cxy = 0;
+        for (let t = 0; t < nFrames; t++) {
+          const x = uxVol[t][0];
+          const y = uyVol[t][0];
+          cxx += x * x;
+          cyy += y * y;
+          cxy += x * y;
+        }
+        thetaProj = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+      }
+      const c = Math.cos(thetaProj);
+      const s = Math.sin(thetaProj);
+      const sig = new Float64Array(nFrames);
+      for (let t = 0; t < nFrames; t++) {
+        sig[t] = uxVol[t][0] * c + uyVol[t][0] * s;
+      }
+      rawSignals.push({ p, sig });
+    } else {
+      const x0 = Math.max(0, Math.round(px) - 4);
+      const y0 = Math.max(0, Math.round(py) - 4);
+      const x1 = Math.min(width, x0 + 9);
+      const y1 = Math.min(height, y0 + 9);
+      const mR = new Float64Array(nFrames);
+      const mG = new Float64Array(nFrames);
+      const mB = new Float64Array(nFrames);
+      const cnt = Math.max(1, (x1 - x0) * (y1 - y0));
+      for (let t = 0; t < nFrames; t++) {
+        const fr = stabRgbF3[t];
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const o = (y * width + x) * 3;
+            sr += fr[o];
+            sg += fr[o + 1];
+            sb += fr[o + 2];
+          }
+        }
+        mR[t] = sr / cnt;
+        mG[t] = sg / cnt;
+        mB[t] = sb / cnt;
+      }
+      const raw1d = extractRppg1D(mR, mG, mB, fps, params.rppg_method ?? 'pos');
+      const vol = Array.from({ length: nFrames }, (_, t) => Float32Array.from([raw1d[t]]));
+      applyTemporalFilterInPlace(vol, fps, params.f_low, params.f_high, params.filter_type);
+      const sig = new Float64Array(nFrames);
+      for (let t = 0; t < nFrames; t++) sig[t] = vol[t][0];
+      rawSignals.push({ p, sig });
+    }
+  }
+
+  let nFft = 1;
+  while (nFft < nFrames * 4) nFft <<= 1;
+  nFft = Math.max(256, nFft);
+
+  const hann = new Float64Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    hann[t] = 0.5 * (1 - Math.cos((2 * Math.PI * t) / Math.max(1, nFrames - 1)));
+  }
+
+  const ffts = rawSignals.map(({ sig }) => {
+    const re = new Float64Array(nFft);
+    const im = new Float64Array(nFft);
+    for (let t = 0; t < nFrames; t++) re[t] = sig[t] * hann[t];
+    fftRadix2(re, im, false);
+    return { re, im };
+  });
+
+  // Dominant bin of Probe 0
+  let refPeakK = 1;
+  let refPeakMag = -1;
+  for (let k = 1; k <= nFft / 2; k++) {
+    const f = (k * fps) / nFft;
+    if (f < params.f_low * 0.9 || f > params.f_high * 1.1) continue;
+    const mag = Math.hypot(ffts[0].re[k], ffts[0].im[k]);
+    if (mag > refPeakMag) {
+      refPeakMag = mag;
+      refPeakK = k;
+    }
+  }
+  const refFreq = (refPeakK * fps) / nFft;
+
+  return rawSignals.map(({ p, sig }, idx) => {
+    const { re, im } = ffts[idx];
+    let pk = 1;
+    let pkMag = -1;
+    for (let k = 1; k <= nFft / 2; k++) {
+      const f = (k * fps) / nFft;
+      if (f < params.f_low * 0.9 || f > params.f_high * 1.1) continue;
+      const mag = Math.hypot(re[k], im[k]);
+      if (mag > pkMag) {
+        pkMag = mag;
+        pk = k;
+      }
+    }
+    const peakHz = pkMag > 1e-8 ? Number(((pk * fps) / nFft).toFixed(3)) : null;
+
+    const absArr = Float64Array.from(sig, (v) => Math.abs(v));
+    absArr.sort();
+    const p95 = absArr[Math.min(nFrames - 1, Math.floor(0.95 * (nFrames - 1)))];
+    let varSum = 0;
+    for (let t = 0; t < nFrames; t++) varSum += sig[t] * sig[t];
+    const peakAmpPx = Math.max(p95, Math.sqrt(varSum / nFrames) * Math.SQRT2);
+    const peakAmpUm =
+      umPerPx !== null && params.mode === 'motion'
+        ? Number((peakAmpPx * umPerPx).toFixed(2))
+        : null;
+
+    let phaseDeg: number | null = 0;
+    let delayMs: number | null = 0;
+    let coherence: number | null = 1;
+
+    if (idx > 0 && refFreq > 0.05) {
+      const k0 = Math.max(1, refPeakK - 1);
+      const k1 = Math.min(Math.floor(nFft / 2), refPeakK + 1);
+      let cRe = 0;
+      let cIm = 0;
+      let pXX = 0;
+      let pYY = 0;
+      for (let k = k0; k <= k1; k++) {
+        const aRe = re[k];
+        const aIm = im[k];
+        const bRe = ffts[0].re[k];
+        const bIm = ffts[0].im[k];
+        cRe += aRe * bRe + aIm * bIm;
+        cIm += aIm * bRe - aRe * bIm;
+        pXX += bRe * bRe + bIm * bIm;
+        pYY += aRe * aRe + aIm * aIm;
+      }
+      if (pXX > 1e-12 && pYY > 1e-12) {
+        const coh = (cRe * cRe + cIm * cIm) / (pXX * pYY);
+        coherence = Number(Math.min(1, Math.max(0, coh)).toFixed(3));
+        const xRe = re[refPeakK] * ffts[0].re[refPeakK] + im[refPeakK] * ffts[0].im[refPeakK];
+        const xIm = im[refPeakK] * ffts[0].re[refPeakK] - re[refPeakK] * ffts[0].im[refPeakK];
+        const deg = (Math.atan2(xIm, xRe) * 180) / Math.PI;
+        phaseDeg = Number(deg.toFixed(1));
+        delayMs = Number(((deg / 360) * (1000 / refFreq)).toFixed(2));
+      } else {
+        phaseDeg = null;
+        delayMs = null;
+        coherence = null;
+      }
+    }
+
+    return {
+      id: p.id || `p${idx + 1}`,
+      label: p.label || `P${idx + 1}`,
+      color: PROBE_COLORS[idx % PROBE_COLORS.length],
+      x: Number(p.x.toFixed(2)),
+      y: Number(p.y.toFixed(2)),
+      waveform: Array.from(sig, (v) => Number(v.toFixed(5))),
+      peak_freq_hz: peakHz,
+      peak_amp_px: Number(peakAmpPx.toFixed(4)),
+      peak_amp_um: peakAmpUm,
+      phase_deg: phaseDeg,
+      delay_ms: delayMs,
+      coherence,
+    };
+  });
+}
+
 function computeSignalSpectrum(
+  targetRgbF3: Float32Array[],
   targetYiqFrames: Float32Array[],
   tw: number,
   th: number,
+  stabRgbF3: Float32Array[],
+  fullW: number,
+  fullH: number,
   fps: number,
-  mode: 'color' | 'motion',
-  fLow: number,
-  fHigh: number,
-  filterType: 'butterworth' | 'ideal',
+  refIdx: number,
+  origSize: [number, number],
+  params: EVMParams,
 ): SignalSpectrum {
   const nFrames = targetYiqFrames.length;
   const times = Array.from({ length: nFrames }, (_, t) => Number((t / fps).toFixed(3)));
@@ -1254,56 +2247,93 @@ function computeSignalSpectrum(
       peak_freq_hz: null,
       peak_bpm: null,
       snr: null,
+      spectrogram: null,
+      probe_signals: null,
+      rppg_method_used: null,
+      skin_pixel_pct: null,
     };
   }
 
-  // For motion mode, compute directional gradient weights from frame 0 so vibrating edges don't cancel
-  const gradSign = new Float32Array(tw * th);
-  const f0 = targetYiqFrames[0];
-  let gradCount = 0;
-  if (mode === 'motion' && tw >= 4 && th >= 4) {
-    for (let y = 1; y < th - 1; y++) {
-      for (let x = 1; x < tw - 1; x++) {
-        const idx = y * tw + x;
-        const gx = f0[(idx + 1) * 3] - f0[(idx - 1) * 3];
-        const gy = f0[(idx + tw) * 3] - f0[(idx - tw) * 3];
-        const gMag = Math.hypot(gx, gy);
-        if (gMag > 0.04) {
-          const proj = gx + 0.7 * gy;
-          gradSign[idx] = proj >= 0 ? 1 : -1;
-          gradCount++;
+  let rppgUsed: 'pos' | 'chrom' | 'yiq' | null = null;
+  let skinPct: number | null = null;
+  let rawSeries: Float32Array[];
+
+  if (params.mode === 'motion') {
+    const gradSign = new Float32Array(tw * th);
+    const f0 = targetYiqFrames[Math.min(refIdx, nFrames - 1)];
+    let gradCount = 0;
+    const hasAxis = params.motion_axis_deg !== undefined && params.motion_axis_deg !== null;
+    const axRad = hasAxis ? ((params.motion_axis_deg as number) * Math.PI) / 180 : 0;
+    const cosAx = Math.cos(axRad);
+    const sinAx = Math.sin(axRad);
+
+    if (tw >= 4 && th >= 4) {
+      for (let y = 1; y < th - 1; y++) {
+        for (let x = 1; x < tw - 1; x++) {
+          const idx = y * tw + x;
+          const gx = f0[(idx + 1) * 3] - f0[(idx - 1) * 3];
+          const gy = f0[(idx + tw) * 3] - f0[(idx - tw) * 3];
+          const gMag = Math.hypot(gx, gy);
+          if (gMag > 0.04) {
+            const proj = hasAxis ? gx * cosAx + gy * sinAx : gx + 0.7 * gy;
+            gradSign[idx] = proj >= 0 ? 1 : -1;
+            gradCount++;
+          }
         }
       }
     }
+
+    rawSeries = Array.from({ length: nFrames }, (_, t) => {
+      const fr = targetYiqFrames[t];
+      let sum = 0;
+      if (gradCount >= 8) {
+        for (let p = 0; p < tw * th; p++) {
+          if (gradSign[p] !== 0) sum += gradSign[p] * fr[p * 3];
+        }
+        return Float32Array.from([sum / gradCount]);
+      }
+      for (let p = 0; p < tw * th; p++) sum += fr[p * 3];
+      return Float32Array.from([sum / (tw * th)]);
+    });
+  } else {
+    rppgUsed = params.rppg_method ?? 'pos';
+    const { mask, pct } = computeSkinMaskRgbFloat3(
+      targetRgbF3[Math.min(refIdx, nFrames - 1)],
+      tw,
+      th,
+    );
+    skinPct = Number(pct.toFixed(1));
+    const useSkin = params.skin_mask_only !== false && pct >= 8.0;
+
+    const meanR = new Float64Array(nFrames);
+    const meanG = new Float64Array(nFrames);
+    const meanB = new Float64Array(nFrames);
+    for (let t = 0; t < nFrames; t++) {
+      const fr = targetRgbF3[t];
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let cnt = 0;
+      for (let p = 0; p < tw * th; p++) {
+        if (useSkin && !mask[p]) continue;
+        const o = p * 3;
+        sr += fr[o];
+        sg += fr[o + 1];
+        sb += fr[o + 2];
+        cnt++;
+      }
+      const denom = Math.max(1, cnt);
+      meanR[t] = sr / denom;
+      meanG[t] = sg / denom;
+      meanB[t] = sb / denom;
+    }
+    const rppg1d = extractRppg1D(meanR, meanG, meanB, fps, rppgUsed);
+    rawSeries = Array.from({ length: nFrames }, (_, t) => Float32Array.from([rppg1d[t]]));
   }
 
-  const rawSeries: Float32Array[] = Array.from({ length: nFrames }, (_, t) => {
-    const fr = targetYiqFrames[t];
-    let sum = 0;
-    if (mode === 'color') {
-      // Y + I chrominance boost captures subtle red/pulse changes cleanly
-      for (let p = 0; p < tw * th; p++) {
-        sum += fr[p * 3] + 1.4 * fr[p * 3 + 1];
-      }
-      return Float32Array.from([sum / (tw * th)]);
-    }
-
-    if (gradCount >= 8) {
-      for (let p = 0; p < tw * th; p++) {
-        if (gradSign[p] !== 0) sum += gradSign[p] * fr[p * 3];
-      }
-      return Float32Array.from([sum / gradCount]);
-    }
-
-    for (let p = 0; p < tw * th; p++) sum += fr[p * 3];
-    return Float32Array.from([sum / (tw * th)]);
-  });
-
-  applyTemporalFilterInPlace(rawSeries, fps, fLow, fHigh, filterType);
-
+  applyTemporalFilterInPlace(rawSeries, fps, params.f_low, params.f_high, params.filter_type);
   const waveform = rawSeries.map((s) => Number(s[0].toFixed(5)));
 
-  // High-resolution zero-padded Radix-2 FFT spectrum
   let nFft = 1;
   while (nFft < nFrames * 4) nFft <<= 1;
   nFft = Math.max(256, nFft);
@@ -1311,13 +2341,12 @@ function computeSignalSpectrum(
   const re = new Float64Array(nFft);
   const im = new Float64Array(nFft);
   for (let t = 0; t < nFrames; t++) {
-    // Hann window reduces spectral leakage
     const win = 0.5 * (1 - Math.cos((2 * Math.PI * t) / (nFrames - 1)));
     re[t] = waveform[t] * win;
   }
   fftRadix2(re, im, false);
 
-  const maxFreqShow = Math.min(0.5 * fps, 15.0);
+  const maxFreqShow = Math.min(0.5 * fps, Math.max(15.0, params.f_high * 1.4));
   const freqs: number[] = [];
   const magnitudes: number[] = [];
   let peakFreq: number | null = null;
@@ -1329,7 +2358,7 @@ function computeSignalSpectrum(
     const mag = Math.hypot(re[k], im[k]);
     freqs.push(Number(f.toFixed(3)));
     magnitudes.push(Number(mag.toFixed(4)));
-    if (f >= fLow * 0.9 && f <= fHigh * 1.1 && mag > peakMag) {
+    if (f >= params.f_low * 0.9 && f <= params.f_high * 1.1 && mag > peakMag) {
       peakMag = mag;
       peakFreq = Number(f.toFixed(2));
     }
@@ -1347,6 +2376,17 @@ function computeSignalSpectrum(
       ? Number((peakFreq * 60).toFixed(1))
       : null;
 
+  const spectrogram = computeStftSpectrogram(waveform, fps, params.f_high, maxFreqShow);
+  const probeSignals = computeProbeSignalsFloat3(
+    stabRgbF3,
+    fullW,
+    fullH,
+    fps,
+    refIdx,
+    origSize,
+    params,
+  );
+
   return {
     times,
     waveform,
@@ -1355,6 +2395,10 @@ function computeSignalSpectrum(
     peak_freq_hz: peakFreq,
     peak_bpm: peakBpm,
     snr,
+    spectrogram,
+    probe_signals: probeSignals,
+    rppg_method_used: rppgUsed,
+    skin_pixel_pct: skinPct,
   };
 }
 
@@ -1368,7 +2412,7 @@ export function autoDetectDominantBand(
   const nFrames = framesRgba.length;
   const nyquist = 0.5 * fps;
   const minHz = 0.25;
-  const maxHz = Math.max(0.6, Math.min(nyquist - 0.15, 10.0));
+  const maxHz = Math.max(0.6, Math.min(nyquist - 0.15, Math.max(10.0, nyquist * 0.85)));
 
   const box: [number, number, number, number] = roi
     ? scaleAndClampRoi(roi, [width, height], [width, height])!
@@ -1413,7 +2457,7 @@ export function autoDetectDominantBand(
     }
   }
 
-  const halfSpan = Math.max(0.35, Math.min(1.0, bestFreq * 0.35));
+  const halfSpan = Math.max(0.35, Math.min(2.0, bestFreq * 0.35));
   const fLow = Number(Math.max(0.1, bestFreq - halfSpan).toFixed(2));
   const fHigh = Number(Math.min(nyquist - 0.05, bestFreq + halfSpan).toFixed(2));
   const peakHz = Number(bestFreq.toFixed(2));
@@ -1427,16 +2471,18 @@ export function buildStabilizationCacheKey(
   params: EVMParams,
   scaledRoi: [number, number, number, number] | null,
 ): string {
+  const effectiveFps = params.capture_fps_override ?? 0;
   const bandKey =
     params.band_split_stabilization && params.mode === 'motion' && params.f_low >= 0.75
-      ? params.f_low.toFixed(2)
-      : 'full';
+      ? `${params.f_low.toFixed(2)}@${effectiveFps}`
+      : `full@${effectiveFps}`;
   return [
     videoId,
     params.stabilize ? '1' : '0',
     params.tracking_mode,
     scaledRoi ? scaledRoi.join(',') : 'none',
     params.non_rigid_refinement ? '1' : '0',
+    params.rolling_shutter_correction ? '1' : '0',
     params.reference_frame,
     bandKey,
   ].join('|');
@@ -1459,6 +2505,8 @@ export function runBrowserEvmPipeline(
 } {
   const t0 = performance.now();
   const nFrames = framesRgba.length;
+  const effectiveFps = params.capture_fps_override ?? fps;
+  const refIdx = Math.max(0, Math.min(nFrames - 1, Math.round(params.reference_frame || 0)));
   const scaledRoi = scaleAndClampRoi(params.roi, origSize, [width, height]);
   const isObjectTrack = params.tracking_mode === 'object_track' && scaledRoi !== null;
   const isRoiMode = (params.tracking_mode === 'roi_crop' || isObjectTrack) && scaledRoi !== null;
@@ -1524,7 +2572,7 @@ export function runBrowserEvmPipeline(
           (frac) => {
             onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking target translation, rotation & scale');
           },
-          params.reference_frame,
+          refIdx,
         );
         transforms = objRes.transforms;
         trackedBoxes = objRes.trackedBoxes;
@@ -1537,22 +2585,25 @@ export function runBrowserEvmPipeline(
           (frac) => {
             onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking motion across frames');
           },
-          params.reference_frame,
+          refIdx,
         );
       }
 
-      // Band-Split Stabilization: keep tremors >= f_low intact while canceling macro arm swing < 0.65 * f_low
       if (params.band_split_stabilization && params.mode === 'motion' && params.f_low >= 0.75) {
-        transforms = smoothTransformsBandSplit(transforms, fps, params.f_low);
+        transforms = smoothTransformsBandSplit(transforms, effectiveFps, params.f_low);
       }
 
       stabRgbF3 = warpRgbaToFloat3Rgb(framesRgba, width, height, transforms);
+      if (params.rolling_shutter_correction) {
+        onProgress?.('stabilizing', 38, 'Correcting rolling-shutter strip wobble');
+        stabRgbF3 = correctRollingShutterStripsFloat3(stabRgbF3, width, height, refIdx);
+      }
 
       if (isObjectTrack && scaledRoi && params.non_rigid_refinement) {
         onProgress?.('stabilizing', 40, 'Refining coarse limb flex inside target ROI');
         const [, , rw, rh] = scaledRoi;
         const croppedStab = cropFloat3Roi(stabRgbF3, width, scaledRoi);
-        const nrRes = refineNonRigidRoiFloat3(croppedStab, rw, rh, params.reference_frame);
+        const nrRes = refineNonRigidRoiFloat3(croppedStab, rw, rh, refIdx);
         refinedRoiRgbF3 = nrRes.refinedFrames;
         nonRigidMeshes = nrRes.meshes;
         mseAfter = computeMotionMseFloat3(refinedRoiRgbF3, rw, rh, 4, null);
@@ -1588,19 +2639,50 @@ export function runBrowserEvmPipeline(
     stabilizationScope,
   };
 
+  const {
+    cleanedFramesRgbF3,
+    frameEnvelope,
+    qualityScore,
+    flaggedFrames,
+    warnings: qualityWarnings,
+  } = analyzeAndCleanFramesFloat3(
+    stabRgbF3,
+    width,
+    height,
+    isRoiMode ? scaledRoi : null,
+    effectiveFps,
+    refIdx,
+    mseBefore,
+    mseAfter,
+    reductionPct,
+    params,
+  );
+
   onProgress?.(
     'filtering',
     48,
-    params.mode === 'motion' && params.motion_algorithm === 'riesz'
-      ? 'Running phase-based Riesz magnification'
-      : `Running ${params.mode} magnification (${params.filter_type})`,
+    params.mode === 'motion'
+      ? params.motion_algorithm === 'acceleration'
+        ? 'Running Video Acceleration Magnification'
+        : params.motion_algorithm === 'riesz'
+          ? 'Running phase-based Riesz magnification'
+          : 'Running linear Laplacian motion magnification'
+      : `Running color magnification (${(params.rppg_method ?? 'pos').toUpperCase()})`,
   );
-  const stabYiq = stabRgbF3.map(float3RgbToYiq);
 
-  const runMotionDelta = (vol: Float32Array[], vw: number, vh: number) =>
-    params.motion_algorithm === 'riesz'
-      ? computeRieszMotionDeltaYiq(vol, vw, vh, fps, params)
-      : computeLinearMotionDeltaYiq(vol, vw, vh, fps, params);
+  const stabYiq = cleanedFramesRgbF3.map(float3RgbToYiq);
+  const useDeblock = params.deblock_denoise !== false && params.mode === 'motion';
+
+  const runMotionDelta = (vol: Float32Array[], vw: number, vh: number) => {
+    const cleanVol = useDeblock ? deblockFloat3Yiq(vol, vw, vh) : vol;
+    if (params.motion_algorithm === 'acceleration') {
+      return computeAccelerationDeltaYiq(cleanVol, vw, vh, effectiveFps, params);
+    }
+    if (params.motion_algorithm === 'linear') {
+      return computeLinearMotionDeltaYiq(cleanVol, vw, vh, effectiveFps, params);
+    }
+    return computeRieszMotionDeltaYiq(cleanVol, vw, vh, effectiveFps, params);
+  };
 
   let deltaYiq: Float32Array[];
   let roiDeltaForUnwarp: Float32Array[] | null = null;
@@ -1608,35 +2690,28 @@ export function runBrowserEvmPipeline(
 
   if (isRoiMode && scaledRoi) {
     const [rx, ry, rw, rh] = scaledRoi;
-    const roiYiq = refinedRoiRgbF3
-      ? refinedRoiRgbF3.map(float3RgbToYiq)
-      : stabYiq.map((frame) => {
-          const patch = new Float32Array(rw * rh * 3);
-          for (let y = 0; y < rh; y++) {
-            const srcStart = ((ry + y) * width + rx) * 3;
-            const dstStart = y * rw * 3;
-            patch.set(frame.subarray(srcStart, srcStart + rw * 3), dstStart);
-          }
-          return patch;
-        });
+    const roiRgb = refinedRoiRgbF3 ?? cropFloat3Roi(cleanedFramesRgbF3, width, scaledRoi);
+    const roiYiq = roiRgb.map(float3RgbToYiq);
 
     signalAnalysis = computeSignalSpectrum(
+      roiRgb,
       roiYiq,
       rw,
       rh,
-      fps,
-      params.mode,
-      params.f_low,
-      params.f_high,
-      params.filter_type,
+      cleanedFramesRgbF3,
+      width,
+      height,
+      effectiveFps,
+      refIdx,
+      origSize,
+      params,
     );
 
     const roiDelta =
       params.mode === 'color'
-        ? computeColorDeltaYiq(roiYiq, rw, rh, fps, params)
+        ? computeColorDeltaYiq(roiYiq, rw, rh, effectiveFps, params)
         : runMotionDelta(roiYiq, rw, rh);
 
-    // Exposure / auto-white-balance flicker removal in color mode
     if (params.mode === 'color' && params.compensate_exposure) {
       const bgSeries = stabYiq.map((fr) => {
         let sy = 0;
@@ -1656,7 +2731,7 @@ export function runBrowserEvmPipeline(
         if (cnt === 0) return new Float32Array(3);
         return Float32Array.from([sy / cnt, si / cnt, sq / cnt]);
       });
-      applyTemporalFilterInPlace(bgSeries, fps, params.f_low, params.f_high, params.filter_type);
+      applyTemporalFilterInPlace(bgSeries, effectiveFps, params.f_low, params.f_high, params.filter_type);
       for (let t = 0; t < nFrames; t++) {
         const dy = bgSeries[t][0] * params.alpha;
         const di = bgSeries[t][1] * params.alpha * params.chrom_attenuation;
@@ -1670,8 +2745,18 @@ export function runBrowserEvmPipeline(
       }
     }
 
+    if (params.reject_outlier_frames !== false && flaggedFrames.length > 0) {
+      for (let t = 0; t < nFrames; t++) {
+        const env = frameEnvelope[t];
+        if (env < 0.999) {
+          const p = roiDelta[t];
+          for (let i = 0; i < p.length; i++) p[i] *= env;
+        }
+      }
+    }
+
     const feather = isObjectTrack
-      ? createEllipticalForegroundFeatherMask(framesRgba[0], width, height, scaledRoi, 8)
+      ? createEllipticalForegroundFeatherMask(framesRgba[refIdx], width, height, scaledRoi, 8)
       : createFeatherMask(rw, rh, 8);
 
     if (refinedRoiRgbF3 && params.output_stabilized) {
@@ -1729,30 +2814,38 @@ export function runBrowserEvmPipeline(
       Math.floor(width * 0.5),
       Math.floor(height * 0.5),
     ];
-    const [ax, ay, aw, ah] = analysisBox;
-    const analysisPatch = stabYiq.map((frame) => {
-      const patch = new Float32Array(aw * ah * 3);
-      for (let y = 0; y < ah; y++) {
-        const srcStart = ((ay + y) * width + ax) * 3;
-        patch.set(frame.subarray(srcStart, srcStart + aw * 3), y * aw * 3);
-      }
-      return patch;
-    });
+    const [, , aw, ah] = analysisBox;
+    const analysisRgb = cropFloat3Roi(cleanedFramesRgbF3, width, analysisBox);
+    const analysisYiq = analysisRgb.map(float3RgbToYiq);
+
     signalAnalysis = computeSignalSpectrum(
-      analysisPatch,
+      analysisRgb,
+      analysisYiq,
       aw,
       ah,
-      fps,
-      params.mode,
-      params.f_low,
-      params.f_high,
-      params.filter_type,
+      cleanedFramesRgbF3,
+      width,
+      height,
+      effectiveFps,
+      refIdx,
+      origSize,
+      params,
     );
 
     deltaYiq =
       params.mode === 'color'
-        ? computeColorDeltaYiq(stabYiq, width, height, fps, params)
+        ? computeColorDeltaYiq(stabYiq, width, height, effectiveFps, params)
         : runMotionDelta(stabYiq, width, height);
+
+    if (params.reject_outlier_frames !== false && flaggedFrames.length > 0) {
+      for (let t = 0; t < nFrames; t++) {
+        const env = frameEnvelope[t];
+        if (env < 0.999) {
+          const d = deltaYiq[t];
+          for (let i = 0; i < d.length; i++) d[i] *= env;
+        }
+      }
+    }
   }
 
   onProgress?.('filtering', 85, 'Compositing magnified frames');
@@ -1811,11 +2904,15 @@ export function runBrowserEvmPipeline(
       processed_width: width,
       processed_height: height,
       processing_seconds: elapsed,
+      effective_fps: Number(effectiveFps.toFixed(2)),
       stabilization_mse_before: mseBefore !== null ? Number(mseBefore.toFixed(4)) : null,
       stabilization_mse_after: mseAfter !== null ? Number(mseAfter.toFixed(4)) : null,
       stabilization_reduction_pct: reductionPct,
       stabilization_scope: stabilizationScope,
       tracked_boxes: trackedBoxes,
+      quality_score: qualityScore,
+      flagged_frames: flaggedFrames,
+      quality_warnings: qualityWarnings,
       signal_analysis: signalAnalysis,
     },
   };

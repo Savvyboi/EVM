@@ -4,6 +4,7 @@
  */
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import type { JobMetrics } from '../api/client';
 
 export interface ExportedVideo {
   blob: Blob;
@@ -166,4 +167,130 @@ export async function exportFramesToVideoBlob(
     }
   }
   return exportWithMediaRecorder(framesRgba, width, height, fps);
+}
+
+export async function exportAnnotatedFramesToVideoBlob(
+  framesRgba: Uint8ClampedArray[],
+  width: number,
+  height: number,
+  fps: number,
+  metrics: JobMetrics | null,
+  origSize?: [number, number],
+): Promise<ExportedVideo> {
+  const barH = 72;
+  const outW = Math.max(320, width % 2 === 0 ? width : width + 1);
+  const outH = (height % 2 === 0 ? height : height + 1) + barH;
+
+  const compCanvas = document.createElement('canvas');
+  compCanvas.width = outW;
+  compCanvas.height = outH;
+  const ctx = compCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas 2D unavailable for annotated export');
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = width;
+  srcCanvas.height = height;
+  const srcCtx = srcCanvas.getContext('2d');
+  if (!srcCtx) throw new Error('Canvas 2D unavailable');
+  const srcImg = srcCtx.createImageData(width, height);
+
+  const analysis = metrics?.signal_analysis ?? null;
+  const wave = analysis?.waveform ?? [];
+  const probes = analysis?.probe_signals ?? [];
+  const wMin = wave.length > 0 ? Math.min(...wave) : -1;
+  const wMax = wave.length > 0 ? Math.max(...wave) : 1;
+  const wSpan = Math.max(1e-6, wMax - wMin);
+  const effFps = metrics?.effective_fps ?? fps;
+
+  const annotated: Uint8ClampedArray[] = new Array(framesRgba.length);
+  for (let t = 0; t < framesRgba.length; t++) {
+    srcImg.data.set(framesRgba[t]);
+    srcCtx.putImageData(srcImg, 0, 0);
+
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, 0, outW, outH);
+    const drawX = Math.floor((outW - width) / 2);
+    ctx.drawImage(srcCanvas, drawX, 0);
+
+    // Draw sensor pins on frame if any
+    if (probes.length > 0) {
+      const refW = origSize ? origSize[0] : (metrics?.processed_width ?? width);
+      const refH = origSize ? origSize[1] : (metrics?.processed_height ?? height);
+      const sx = width / Math.max(1, refW);
+      const sy = height / Math.max(1, refH);
+      for (const p of probes) {
+        const px = drawX + p.x * sx;
+        const py = p.y * sy;
+        ctx.save();
+        ctx.fillStyle = p.color;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(px, py, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = 'bold 10px ui-monospace, monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(p.label, px + 7, py + 3);
+        ctx.restore();
+      }
+    }
+
+    // Telemetry bottom bar
+    const barY = outH - barH;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, barY, outW, barH);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(0, barY);
+    ctx.lineTo(outW, barY);
+    ctx.stroke();
+
+    // Header badge text inside bar
+    ctx.font = 'bold 11px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillStyle = '#e2e8f0';
+    const timeSec = (t / effFps).toFixed(2);
+    let summary = `t=${timeSec}s`;
+    if (analysis?.peak_freq_hz != null) {
+      summary += `  Peak ${analysis.peak_freq_hz.toFixed(2)} Hz`;
+    }
+    if (analysis?.peak_bpm != null) {
+      summary += ` (${Math.round(analysis.peak_bpm)} BPM)`;
+    }
+    if (metrics?.quality_score != null) {
+      summary += `  Q:${metrics.quality_score}`;
+    }
+    ctx.fillText(summary, 10, barY + 15);
+
+    // Waveform plot + playhead
+    if (wave.length >= 2) {
+      const plotX = 10;
+      const plotW = outW - 20;
+      const plotTop = barY + 24;
+      const plotH = barH - 32;
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      for (let i = 0; i < wave.length; i++) {
+        const x = plotX + (i / Math.max(1, wave.length - 1)) * plotW;
+        const y = plotTop + plotH - ((wave[i] - wMin) / wSpan) * plotH;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      const headX = plotX + (t / Math.max(1, wave.length - 1)) * plotW;
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(headX, plotTop - 2);
+      ctx.lineTo(headX, plotTop + plotH + 2);
+      ctx.stroke();
+    }
+
+    const compData = ctx.getImageData(0, 0, outW, outH).data;
+    annotated[t] = new Uint8ClampedArray(compData);
+  }
+
+  return exportFramesToVideoBlob(annotated, outW, outH, fps);
 }

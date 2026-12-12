@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EVMParams } from '../../api/client';
+import { buildSignalCsv, buildSignalJson } from '../dataExport';
 import {
   autoDetectDominantBand,
   buildLaplacianPyramid,
@@ -402,5 +403,142 @@ describe('Browser EVM Engine', () => {
     const outAmp = bandAmplitudeAtFreq(sampleEdge(magnifiedFramesRgba), fps, 2.5);
     expect(outAmp).toBeGreaterThan(baseAmp * 3.0);
     expect(outAmp).toBeGreaterThan(noSplitAmp * 1.5);
+  });
+
+  it('supports Video Acceleration Magnification, axial Riesz lock, outlier rejection, POS rPPG, sensors & export', () => {
+    const width = 160;
+    const height = 120;
+    const fps = 30;
+    const nFrames = 90;
+    const framesRgba: Uint8ClampedArray[] = [];
+
+    for (let t = 0; t < nFrames; t++) {
+      const timeS = t / fps;
+      const glare = 12 * Math.sin(2 * Math.PI * 0.8 * timeS);
+      const pulseG = 3.5 * Math.sin(2 * Math.PI * 1.5 * timeS);
+      const cy1 = 40 + 0.35 * Math.sin(2 * Math.PI * 2.0 * timeS);
+      const cy2 = 85 - 0.35 * Math.sin(2 * Math.PI * 2.0 * timeS);
+
+      const fr = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          let r = 190 + glare;
+          let g = 140 + glare + pulseG;
+          let b = 120 + glare;
+
+          for (const cyM of [cy1, cy2]) {
+            const d = Math.hypot(x - 80, y - cyM);
+            const a = Math.min(1, Math.max(0, 8 - d + 0.5));
+            r = r * (1 - a) + 45 * a;
+            g = g * (1 - a) + 40 * a;
+            b = b * (1 - a) + 35 * a;
+          }
+
+          const o = (y * width + x) * 4;
+          fr[o] = Math.min(255, Math.max(0, Math.round(r)));
+          fr[o + 1] = Math.min(255, Math.max(0, Math.round(g)));
+          fr[o + 2] = Math.min(255, Math.max(0, Math.round(b)));
+          fr[o + 3] = 255;
+        }
+      }
+      framesRgba.push(fr);
+    }
+
+    // Inject black glitch frame
+    const messyFrames = framesRgba.map((f) => new Uint8ClampedArray(f));
+    messyFrames[45].fill(0);
+    for (let p = 3; p < messyFrames[45].length; p += 4) messyFrames[45][p] = 255;
+
+    // 1. Axial Riesz 90 deg vs 0 deg + outlier rejection
+    const vertParams = makeBaseParams({
+      mode: 'motion',
+      motion_algorithm: 'riesz',
+      motion_axis_deg: 90,
+      alpha: 15,
+      f_low: 1.4,
+      f_high: 2.8,
+      stabilize: false,
+      reject_outlier_frames: true,
+      probe_points: [
+        { id: 'p1', label: 'P1', x: 80, y: 47 },
+        { id: 'p2', label: 'P2', x: 80, y: 92 },
+      ],
+      calibration: { px_distance: 50, real_mm: 10 },
+    });
+    const resVert = runBrowserEvmPipeline(messyFrames, width, height, fps, vertParams);
+    expect(resVert.metrics.flagged_frames).toContain(45);
+    expect(resVert.metrics.quality_score).toBeLessThan(100);
+    expect(resVert.metrics.signal_analysis?.spectrogram?.freqs.length).toBeGreaterThan(2);
+
+    const probes = resVert.metrics.signal_analysis?.probe_signals;
+    expect(probes).toHaveLength(2);
+    expect(probes![0].peak_amp_um).toBeGreaterThan(10);
+    expect(Math.abs(probes![1].phase_deg!)).toBeGreaterThan(135);
+    expect(probes![1].coherence).toBeGreaterThan(0.75);
+
+    const csv = buildSignalCsv(resVert.metrics.signal_analysis!, resVert.metrics);
+    expect(csv).toContain('P1_waveform');
+    expect(csv).toContain('# virtual_sensor_summary');
+    const json = buildSignalJson('test.mp4', vertParams, resVert.metrics);
+    expect(JSON.parse(json).video_name).toBe('test.mp4');
+
+    // Clean axial comparison (90 deg vs 0 deg on vertical-only edge oscillation)
+    const clean90 = runBrowserEvmPipeline(framesRgba, width, height, fps, vertParams);
+    const clean0 = runBrowserEvmPipeline(framesRgba, width, height, fps, {
+      ...vertParams,
+      motion_axis_deg: 0,
+    });
+    const sampleTopEdge = (frames: Uint8ClampedArray[]) =>
+      frames.map((f) => {
+        let s = 0;
+        let c = 0;
+        for (let x = 77; x <= 83; x++) {
+          s += f[(47 * width + x) * 4];
+          c++;
+        }
+        return s / c;
+      });
+    expect(bandAmplitudeAtFreq(sampleTopEdge(clean90.magnifiedFramesRgba), fps, 2.0)).toBeGreaterThan(
+      bandAmplitudeAtFreq(sampleTopEdge(clean0.magnifiedFramesRgba), fps, 2.0) * 2.0,
+    );
+
+    // 2. Acceleration mode on same 2.0 Hz target
+    const accelRes = runBrowserEvmPipeline(
+      framesRgba,
+      width,
+      height,
+      fps,
+      makeBaseParams({
+        mode: 'motion',
+        motion_algorithm: 'acceleration',
+        alpha: 15,
+        f_low: 1.4,
+        f_high: 2.8,
+        stabilize: false,
+      }),
+    );
+    expect(bandAmplitudeAtFreq(sampleTopEdge(accelRes.magnifiedFramesRgba), fps, 2.0)).toBeGreaterThan(
+      bandAmplitudeAtFreq(sampleTopEdge(framesRgba), fps, 2.0) * 2.0,
+    );
+
+    // 3. POS rPPG ignores brightness glare and locks onto 1.5 Hz skin pulse
+    const posRes = runBrowserEvmPipeline(
+      framesRgba,
+      width,
+      height,
+      fps,
+      makeBaseParams({
+        mode: 'color',
+        alpha: 20,
+        f_low: 1.1,
+        f_high: 2.0,
+        rppg_method: 'pos',
+        skin_mask_only: true,
+        stabilize: false,
+      }),
+    );
+    expect(posRes.metrics.signal_analysis?.rppg_method_used).toBe('pos');
+    expect(posRes.metrics.signal_analysis?.skin_pixel_pct).toBeGreaterThan(50);
+    expect(posRes.metrics.signal_analysis?.peak_freq_hz).toBeCloseTo(1.5, 1);
   });
 });

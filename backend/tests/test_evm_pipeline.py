@@ -436,3 +436,177 @@ def test_signal_analysis_peak_bpm_and_reference_frame():
     assert sig["peak_bpm"] is not None
     assert abs(sig["peak_bpm"] - 90.0) <= 10.0
     assert sig["snr"] is not None and sig["snr"] > 2.0
+
+
+def test_acceleration_magnification_ignores_large_linear_motion():
+    """Video Acceleration Magnification magnifies micro-oscillation during linear sweep without tracking."""
+    import cv2
+
+    fps = 30.0
+    n_frames = 90
+    w, h = 160, 120
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    frames = np.empty((n_frames, h, w, 3), dtype=np.uint8)
+    for t in range(n_frames):
+        time_s = t / fps
+        # Smooth optical edge (~6 px) drifting linearly (+0.15 px/frame -> ~13.5 px) + 3.0 Hz +-0.2 px vibration
+        cx = 60.0 + 0.15 * t + 0.2 * np.sin(2.0 * np.pi * 3.0 * time_s)
+        dist = np.hypot(xx - cx, yy - 60.0)
+        alpha = np.clip(18.0 - dist + 0.5, 0.0, 1.0)
+        alpha = cv2.GaussianBlur(alpha.astype(np.float32), (0, 0), sigmaX=2.5, sigmaY=2.5)[..., None]
+        val = 45.0 * (1.0 - alpha) + 215.0 * alpha
+        frames[t] = np.clip(np.rint(np.repeat(val, 3, axis=-1)), 0, 255).astype(np.uint8)
+
+    cfg = EVMConfig(
+        mode="motion",
+        motion_algorithm="acceleration",
+        alpha=25.0,
+        f_low=2.0,
+        f_high=4.5,
+        stabilize=False,
+        deblock_denoise=False,
+        reject_outlier_frames=False,
+    )
+    out_frames, metrics = run_evm_pipeline(frames, fps=fps, config=cfg)
+    assert out_frames.shape == frames.shape
+
+    def sample_subpixel_edge(vol: np.ndarray) -> np.ndarray:
+        vals = np.empty(n_frames, dtype=np.float64)
+        for t in range(n_frames):
+            ex = 60.0 + 0.15 * t + 18.0
+            x0 = int(np.floor(ex))
+            fx = ex - x0
+            s0 = np.mean(vol[t, 56:64, x0, :])
+            s1 = np.mean(vol[t, 56:64, x0 + 1, :])
+            vals[t] = (1.0 - fx) * s0 + fx * s1
+        return vals
+
+    in_edge = sample_subpixel_edge(frames)
+    out_edge = sample_subpixel_edge(out_frames)
+    assert _band_amplitude_at_freq(out_edge, fps, 3.0) > _band_amplitude_at_freq(in_edge, fps, 3.0) * 2.5
+    assert metrics["signal_analysis"]["spectrogram"] is not None
+
+
+def test_axial_riesz_projection_and_outlier_gating():
+    """Verify directional lock isolates vertical vs horizontal vibration and gates glitched frames."""
+    import cv2
+
+    fps = 30.0
+    n_frames = 90
+    w, h = 160, 120
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    frames = np.empty((n_frames, h, w, 3), dtype=np.uint8)
+    for t in range(n_frames):
+        time_s = t / fps
+        # Smooth sub-pixel anti-aliased horizontal bar oscillating vertically at 2.5 Hz
+        cy = 60.0 + 0.25 * np.sin(2.0 * np.pi * 2.5 * time_s)
+        alpha_x = np.clip(30.5 - np.abs(xx - 80.0), 0.0, 1.0)
+        alpha_y = np.clip(14.5 - np.abs(yy - cy), 0.0, 1.0)
+        box = alpha_x * alpha_y
+        blurred = cv2.GaussianBlur(box, (5, 5), 1.0)[..., None]
+        val = 40.0 + 180.0 * blurred
+        frames[t] = np.clip(np.rint(np.repeat(val, 3, axis=-1)), 0, 255).astype(np.uint8)
+
+    # Inject a dark glitch frame at t=45
+    frames_messy = frames.copy()
+    frames_messy[45] = 0
+
+    cfg_vert = EVMConfig(
+        mode="motion",
+        motion_algorithm="riesz",
+        motion_axis_deg=90.0,
+        alpha=20.0,
+        f_low=1.5,
+        f_high=3.5,
+        stabilize=False,
+        reject_outlier_frames=True,
+    )
+    out_vert, metrics = run_evm_pipeline(frames_messy, fps=fps, config=cfg_vert)
+    assert 45 in metrics["flagged_frames"]
+    assert metrics["quality_score"] < 100
+    assert any(w_item["code"] == "outlier_frames" for w_item in metrics["quality_warnings"])
+    assert float(np.mean(out_vert[45])) > 10.0
+
+    # Compare added magnification delta along top horizontal edge for 90 deg (vertical) vs 0 deg (horizontal)
+    out_90, _ = run_evm_pipeline(frames, fps=fps, config=EVMConfig(**{**cfg_vert.__dict__, "motion_axis_deg": 90.0}))
+    out_0, _ = run_evm_pipeline(frames, fps=fps, config=EVMConfig(**{**cfg_vert.__dict__, "motion_axis_deg": 0.0}))
+    delta_90 = np.mean(out_90[:, 44:48, 65:95, :].astype(np.float32) - frames[:, 44:48, 65:95, :].astype(np.float32), axis=(1, 2, 3))
+    delta_0 = np.mean(out_0[:, 44:48, 65:95, :].astype(np.float32) - frames[:, 44:48, 65:95, :].astype(np.float32), axis=(1, 2, 3))
+    assert _band_amplitude_at_freq(delta_90, fps, 2.5) > _band_amplitude_at_freq(delta_0, fps, 2.5) * 4.0
+
+
+def test_pos_rppg_virtual_sensors_phase_lag_and_calibration():
+    """Verify POS rPPG ignores brightness glare and two probes 180 deg apart report ~180 deg phase lag & um."""
+    fps = 30.0
+    n_frames = 90
+    w, h = 160, 120
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    frames = np.empty((n_frames, h, w, 3), dtype=np.uint8)
+    for t in range(n_frames):
+        time_s = t / fps
+        # Moving specular brightness wave at 0.8 Hz + green-dominant pulse at 1.5 Hz on skin tone
+        glare = 12.0 * np.sin(2.0 * np.pi * 0.8 * time_s)
+        pulse_g = 3.5 * np.sin(2.0 * np.pi * 1.5 * time_s)
+        # Base frame BGR (skin-toned ~ R=190, G=140, B=120)
+        bg = np.stack(
+            [
+                np.full((h, w), 120.0 + glare, dtype=np.float32),
+                np.full((h, w), 140.0 + glare + pulse_g, dtype=np.float32),
+                np.full((h, w), 190.0 + glare, dtype=np.float32),
+            ],
+            axis=-1,
+        )
+        # Add two contrasting markers oscillating 180 degrees out of phase vertically at 2.0 Hz
+        cy1 = 40.0 + 0.35 * np.sin(2.0 * np.pi * 2.0 * time_s)
+        cy2 = 85.0 - 0.35 * np.sin(2.0 * np.pi * 2.0 * time_s)
+        for cy_m in (cy1, cy2):
+            d = np.hypot(xx - 80.0, yy - cy_m)
+            a = np.clip(8.0 - d + 0.5, 0.0, 1.0)[..., None]
+            bg = bg * (1.0 - a) + np.array([35.0, 40.0, 45.0], dtype=np.float32) * a
+        frames[t] = np.clip(np.rint(bg), 0, 255).astype(np.uint8)
+
+    # 1. Color POS rPPG check (1.5 Hz pulse = 90 BPM)
+    _, color_metrics = run_evm_pipeline(
+        frames,
+        fps=fps,
+        config=EVMConfig(
+            mode="color",
+            alpha=20.0,
+            f_low=1.1,
+            f_high=2.0,
+            rppg_method="pos",
+            skin_mask_only=True,
+            stabilize=False,
+        ),
+    )
+    sig_c = color_metrics["signal_analysis"]
+    assert sig_c["rppg_method_used"] == "pos"
+    assert sig_c["skin_pixel_pct"] > 50.0
+    assert abs(sig_c["peak_freq_hz"] - 1.5) <= 0.15
+
+    # 2. Motion virtual sensors check: P1 (80, 48) bottom edge of top dot vs P2 (80, 93) -> 180 deg out of phase
+    _, motion_metrics = run_evm_pipeline(
+        frames,
+        fps=fps,
+        config=EVMConfig(
+            mode="motion",
+            motion_algorithm="riesz",
+            alpha=15.0,
+            f_low=1.4,
+            f_high=2.8,
+            stabilize=False,
+            probe_points=[
+                {"id": "p1", "label": "P1", "x": 80.0, "y": 47.0},
+                {"id": "p2", "label": "P2", "x": 80.0, "y": 92.0},
+            ],
+            calibration={"px_distance": 50.0, "real_mm": 10.0},
+        ),
+    )
+    probes = motion_metrics["signal_analysis"]["probe_signals"]
+    assert probes is not None and len(probes) == 2
+    assert probes[0]["peak_amp_um"] is not None and probes[0]["peak_amp_um"] > 10.0
+    assert abs(probes[1]["phase_deg"]) > 135.0
+    assert probes[1]["coherence"] > 0.75

@@ -909,3 +909,128 @@ def unwarp_non_rigid_delta(
             borderValue=0.0,
         )
     return out
+
+
+def _estimate_strip_translation_2dof(
+    ref_gray: np.ndarray,
+    cur_gray: np.ndarray,
+    y0: int,
+    y1: int,
+    max_shift_px: float,
+) -> tuple[float, float]:
+    """Estimate sub-pixel (dx, dy) translation of a horizontal strip via 2-DOF IC-LK."""
+    h, w = ref_gray.shape
+    margin = max(2, min(w // 6, int(max_shift_px)))
+    x0 = margin + 1
+    x1 = w - margin - 1
+    ys = max(1, y0)
+    ye = min(h - 1, y1)
+    if x1 <= x0 + 4 or ye <= ys + 2:
+        return 0.0, 0.0
+
+    patch_ref = ref_gray[ys:ye, x0:x1]
+    ix = 0.5 * (ref_gray[ys:ye, x0 + 1 : x1 + 1] - ref_gray[ys:ye, x0 - 1 : x1 - 1])
+    iy = 0.5 * (ref_gray[ys + 1 : ye + 1, x0:x1] - ref_gray[ys - 1 : ye - 1, x0:x1])
+
+    h00 = float(np.sum(ix * ix)) + 1e-3
+    h01 = float(np.sum(ix * iy))
+    h11 = float(np.sum(iy * iy)) + 1e-3
+    det = h00 * h11 - h01 * h01
+    if abs(det) < 1e-6:
+        return 0.0, 0.0
+
+    yy, xx = np.mgrid[ys:ye, x0:x1].astype(np.float32)
+    dx = 0.0
+    dy = 0.0
+    for _ in range(6):
+        map_x = (xx + np.float32(dx)).astype(np.float32)
+        map_y = (yy + np.float32(dy)).astype(np.float32)
+        sampled = cv2.remap(
+            cur_gray,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        err = sampled - patch_ref
+        err = err - float(np.mean(err))
+        b0 = float(np.sum(ix * err))
+        b1 = float(np.sum(iy * err))
+        ddx = (h11 * b0 - h01 * b1) / det
+        ddy = (h00 * b1 - h01 * b0) / det
+        if not (np.isfinite(ddx) and np.isfinite(ddy)):
+            break
+        dx = float(np.clip(dx - np.clip(ddx, -2.0, 2.0), -max_shift_px, max_shift_px))
+        dy = float(np.clip(dy - np.clip(ddy, -2.0, 2.0), -max_shift_px, max_shift_px))
+        if abs(ddx) < 1e-3 and abs(ddy) < 1e-3:
+            break
+    return dx, dy
+
+
+def correct_rolling_shutter_strips(
+    frames_f32: np.ndarray,
+    ref_idx: int = 0,
+    num_strips: int = 4,
+    max_shift_px: float = 8.0,
+) -> np.ndarray:
+    """Compensate row-wise rolling-shutter wobble via horizontal strip 2-DOF IC-LK alignment."""
+    n_frames, h, w = frames_f32.shape[:3]
+    if n_frames < 2 or h < 24 or w < 24:
+        return frames_f32
+
+    ref = max(0, min(n_frames - 1, int(ref_idx)))
+    strips = max(2, min(8, int(num_strips)))
+    strip_h = max(8, h // strips)
+
+    ref_gray = _frame_to_gray_u8(frames_f32[ref]).astype(np.float32)
+    out = np.empty_like(frames_f32)
+    out[ref] = frames_f32[ref]
+
+    grid_x, grid_y = np.meshgrid(
+        np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32)
+    )
+    y_rows = np.arange(h, dtype=np.float32)
+
+    strip_bounds: list[tuple[int, int, float]] = []
+    for s in range(strips):
+        y0 = s * strip_h
+        y1 = h if s == strips - 1 else min(h, (s + 1) * strip_h)
+        if y1 - y0 >= 6:
+            strip_bounds.append((y0, y1, 0.5 * (y0 + y1 - 1)))
+
+    if len(strip_bounds) < 2:
+        return frames_f32
+
+    centers_y = np.array([b[2] for b in strip_bounds], dtype=np.float32)
+    is_f32 = frames_f32.dtype == np.float32
+
+    for t in range(n_frames):
+        if t == ref:
+            continue
+        gray_t = _frame_to_gray_u8(frames_f32[t]).astype(np.float32)
+        dxs = np.zeros(len(strip_bounds), dtype=np.float32)
+        dys = np.zeros(len(strip_bounds), dtype=np.float32)
+
+        for idx, (y0, y1, _) in enumerate(strip_bounds):
+            dx, dy = _estimate_strip_translation_2dof(
+                ref_gray, gray_t, y0=y0, y1=y1, max_shift_px=max_shift_px
+            )
+            dxs[idx] = dx
+            dys[idx] = dy
+
+        row_dx = np.interp(y_rows, centers_y, dxs).astype(np.float32)[:, None]
+        row_dy = np.interp(y_rows, centers_y, dys).astype(np.float32)[:, None]
+        map_x = grid_x + row_dx
+        map_y = grid_y + row_dy
+        remapped = cv2.remap(
+            frames_f32[t],
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        if is_f32:
+            np.clip(remapped, 0.0, 1.0, out=remapped)
+        out[t] = remapped
+
+    return out

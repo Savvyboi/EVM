@@ -20,6 +20,45 @@ class UploadResponse(BaseModel):
     default_roi: list[int] | None = None
 
 
+class ProbePoint(BaseModel):
+    id: str
+    label: str
+    x: float
+    y: float
+
+
+class ScaleCalibration(BaseModel):
+    px_distance: float = Field(..., gt=0.0)
+    real_mm: float = Field(..., gt=0.0)
+
+
+class QualityWarning(BaseModel):
+    severity: Literal["info", "warning"]
+    code: str
+    message: str
+
+
+class SpectrogramData(BaseModel):
+    times: list[float]
+    freqs: list[float]
+    power: list[list[float]]
+
+
+class ProbeSignal(BaseModel):
+    id: str
+    label: str
+    color: str
+    x: float
+    y: float
+    waveform: list[float]
+    peak_freq_hz: float | None = None
+    peak_amp_px: float = 0.0
+    peak_amp_um: float | None = None
+    phase_deg: float | None = None
+    delay_ms: float | None = None
+    coherence: float | None = None
+
+
 class SignalSpectrum(BaseModel):
     times: list[float]
     waveform: list[float]
@@ -28,6 +67,10 @@ class SignalSpectrum(BaseModel):
     peak_freq_hz: float | None = None
     peak_bpm: float | None = None
     snr: float | None = None
+    spectrogram: SpectrogramData | None = None
+    probe_signals: list[ProbeSignal] | None = None
+    rppg_method_used: Literal["pos", "chrom", "yiq"] | None = None
+    skin_pixel_pct: float | None = None
 
 
 class EVMParams(BaseModel):
@@ -45,7 +88,16 @@ class EVMParams(BaseModel):
     output_stabilized: bool = True
     roi: list[int] | None = None
     full_resolution: bool = False
-    motion_algorithm: Literal["riesz", "linear"] = "riesz"
+    motion_algorithm: Literal["riesz", "acceleration", "linear"] = "riesz"
+    motion_axis_deg: float | None = Field(None, ge=0.0, le=180.0)
+    deblock_denoise: bool = True
+    reject_outlier_frames: bool = True
+    rolling_shutter_correction: bool = False
+    rppg_method: Literal["pos", "chrom", "yiq"] = "pos"
+    skin_mask_only: bool = True
+    capture_fps_override: float | None = Field(None, gt=1.0, le=1000.0)
+    probe_points: list[ProbePoint] | None = None
+    calibration: ScaleCalibration | None = None
     band_split_stabilization: bool = True
     compensate_exposure: bool = True
     reference_frame: int = Field(0, ge=0)
@@ -81,11 +133,15 @@ class JobMetrics(BaseModel):
     processed_width: int
     processed_height: int
     processing_seconds: float
+    effective_fps: float | None = None
     stabilization_mse_before: float | None = None
     stabilization_mse_after: float | None = None
     stabilization_reduction_pct: float | None = None
     stabilization_scope: Literal["frame", "roi"] | None = None
     tracked_boxes: list[list[float]] | None = None
+    quality_score: int | None = None
+    flagged_frames: list[int] | None = None
+    quality_warnings: list[QualityWarning] | None = None
     signal_analysis: SignalSpectrum | None = None
 
 

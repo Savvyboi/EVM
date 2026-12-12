@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 import numpy as np
-from scipy import signal
+from scipy import ndimage, signal
 
 
 def ideal_bandpass_filter(
@@ -109,6 +109,48 @@ def butterworth_bandpass_filter(
         np.asarray(data, dtype=np.float32),
         axis=axis,
         padlen=padlen,
+    )
+    return filtered.astype(np.float32)
+
+
+def acceleration_temporal_filter(
+    data: np.ndarray,
+    fps: float,
+    f_low: float,
+    f_high: float,
+    axis: int = 0,
+) -> np.ndarray:
+    """Apply normalized 2nd-order Gaussian derivative temporal filter (Video Acceleration Magnification)."""
+    if fps <= 0:
+        raise ValueError(f"fps must be positive, got {fps}")
+    if f_low >= f_high:
+        raise ValueError(f"f_low ({f_low}) must be < f_high ({f_high})")
+
+    n_samples = data.shape[axis]
+    if n_samples < 5:
+        return np.zeros_like(data, dtype=np.float32)
+
+    f_mid = float(np.sqrt(max(1e-4, f_low) * max(1e-4, f_high)))
+    sigma_t = float(np.clip((np.sqrt(2.0) * fps) / (2.0 * np.pi * f_mid), 0.9, 6.0))
+    half_k = int(min(max(2, n_samples // 2 - 1), max(3, np.ceil(3.0 * sigma_t))))
+    k = np.arange(-half_k, half_k + 1, dtype=np.float64)
+
+    sigma2 = sigma_t * sigma_t
+    kernel = ((k * k) / (sigma2 * sigma2) - 1.0 / sigma2) * np.exp(-0.5 * (k * k) / sigma2)
+    kernel -= float(np.mean(kernel))
+
+    omega_mid = (2.0 * np.pi * f_mid) / float(fps)
+    resp = float(np.sum(kernel * np.cos(omega_mid * k)))
+    if abs(resp) < 1e-8:
+        return np.zeros_like(data, dtype=np.float32)
+    # Normalize by signed response at f_mid so in-band oscillations remain in-phase with +alpha
+    kernel = (kernel / resp).astype(np.float32)
+
+    filtered = ndimage.convolve1d(
+        np.asarray(data, dtype=np.float32),
+        kernel,
+        axis=axis,
+        mode="reflect",
     )
     return filtered.astype(np.float32)
 

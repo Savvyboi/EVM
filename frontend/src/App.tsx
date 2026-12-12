@@ -22,6 +22,7 @@ import { ControlPanel } from './components/ControlPanel';
 import { LiveCameraMode } from './components/LiveCameraMode';
 import { RoiSelector, type RoiBox } from './components/RoiSelector';
 import { VideoUploader, type PendingTrimClip } from './components/VideoUploader';
+import { buildSignalCsv, buildSignalJson, triggerTextDownload } from './engine/dataExport';
 
 const DEFAULT_PARAMS: EVMParams = {
   mode: 'motion',
@@ -33,6 +34,15 @@ const DEFAULT_PARAMS: EVMParams = {
   chrom_attenuation: 0.1,
   filter_type: 'butterworth',
   motion_algorithm: 'riesz',
+  motion_axis_deg: null,
+  deblock_denoise: true,
+  reject_outlier_frames: true,
+  rolling_shutter_correction: false,
+  rppg_method: 'pos',
+  skin_mask_only: true,
+  capture_fps_override: null,
+  probe_points: [],
+  calibration: null,
   stabilize: true,
   tracking_mode: 'global',
   non_rigid_refinement: true,
@@ -324,7 +334,8 @@ export default function App() {
     setIsAutoDetecting(true);
     setError(null);
     try {
-      const det = await autoDetectBandInBrowser(video, params.roi);
+      const effFps = params.capture_fps_override ?? video.fps;
+      const det = await autoDetectBandInBrowser(video, params.roi, effFps);
       setParams((prev) => ({
         ...prev,
         f_low: det.f_low,
@@ -335,6 +346,18 @@ export default function App() {
     } finally {
       setIsAutoDetecting(false);
     }
+  };
+
+  const handleExportCsv = () => {
+    if (!video || !job?.metrics?.signal_analysis) return;
+    const csv = buildSignalCsv(job.metrics.signal_analysis, job.metrics);
+    triggerTextDownload(csv, `${video.video_id}_evm_signals.csv`, 'text/csv;charset=utf-8');
+  };
+
+  const handleExportJson = () => {
+    if (!video || !job?.metrics) return;
+    const json = buildSignalJson(video.filename, params, job.metrics);
+    triggerTextDownload(json, `${video.video_id}_evm_report.json`, 'application/json;charset=utf-8');
   };
 
   const handleRunProcessing = async () => {
@@ -490,9 +513,22 @@ export default function App() {
                 engineMode={engineMode}
                 roi={params.roi}
                 referenceFrame={params.reference_frame}
+                probePoints={params.probe_points ?? []}
+                calibration={params.calibration ?? null}
+                motionAxisDeg={
+                  params.mode === 'motion' && params.motion_algorithm === 'riesz'
+                    ? (params.motion_axis_deg ?? null)
+                    : null
+                }
                 onChange={handleRoiChange}
                 onReferenceFrameChange={(frameIdx) =>
                   setParams((prev) => ({ ...prev, reference_frame: frameIdx }))
+                }
+                onProbePointsChange={(probe_points) =>
+                  setParams((prev) => ({ ...prev, probe_points }))
+                }
+                onCalibrationChange={(calibration) =>
+                  setParams((prev) => ({ ...prev, calibration }))
                 }
               />
             </div>
@@ -524,6 +560,8 @@ export default function App() {
               fLow={params.f_low}
               fHigh={params.f_high}
               metrics={job.metrics}
+              onExportCsv={handleExportCsv}
+              onExportJson={handleExportJson}
             />
           </div>
         )}

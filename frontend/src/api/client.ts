@@ -3,6 +3,45 @@ import { decodeVideoFile, frameRgbaToDataUrl, probeLocalVideoFile } from '../eng
 
 export type EngineMode = 'browser' | 'server';
 
+export interface ProbePoint {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+}
+
+export interface ScaleCalibration {
+  px_distance: number;
+  real_mm: number;
+}
+
+export interface QualityWarning {
+  severity: 'info' | 'warning';
+  code: string;
+  message: string;
+}
+
+export interface SpectrogramData {
+  times: number[];
+  freqs: number[];
+  power: number[][];
+}
+
+export interface ProbeSignal {
+  id: string;
+  label: string;
+  color: string;
+  x: number;
+  y: number;
+  waveform: number[];
+  peak_freq_hz: number | null;
+  peak_amp_px: number;
+  peak_amp_um: number | null;
+  phase_deg: number | null;
+  delay_ms: number | null;
+  coherence: number | null;
+}
+
 export interface SignalSpectrum {
   times: number[];
   waveform: number[];
@@ -11,6 +50,10 @@ export interface SignalSpectrum {
   peak_freq_hz: number | null;
   peak_bpm: number | null;
   snr: number | null;
+  spectrogram?: SpectrogramData | null;
+  probe_signals?: ProbeSignal[] | null;
+  rppg_method_used?: 'pos' | 'chrom' | 'yiq' | null;
+  skin_pixel_pct?: number | null;
 }
 
 export interface UploadResponse {
@@ -40,7 +83,16 @@ export interface EVMParams {
   lambda_c: number;
   chrom_attenuation: number;
   filter_type: 'butterworth' | 'ideal';
-  motion_algorithm: 'riesz' | 'linear';
+  motion_algorithm: 'riesz' | 'acceleration' | 'linear';
+  motion_axis_deg?: number | null;
+  deblock_denoise?: boolean;
+  reject_outlier_frames?: boolean;
+  rolling_shutter_correction?: boolean;
+  rppg_method?: 'pos' | 'chrom' | 'yiq';
+  skin_mask_only?: boolean;
+  capture_fps_override?: number | null;
+  probe_points?: ProbePoint[];
+  calibration?: ScaleCalibration | null;
   stabilize: boolean;
   tracking_mode: 'global' | 'object_track' | 'roi_crop';
   non_rigid_refinement: boolean;
@@ -61,11 +113,15 @@ export interface JobMetrics {
   processed_width: number;
   processed_height: number;
   processing_seconds: number;
+  effective_fps?: number | null;
   stabilization_mse_before: number | null;
   stabilization_mse_after: number | null;
   stabilization_reduction_pct: number | null;
   stabilization_scope?: 'frame' | 'roi' | null;
   tracked_boxes?: number[][] | null;
+  quality_score?: number | null;
+  flagged_frames?: number[] | null;
+  quality_warnings?: QualityWarning[] | null;
   signal_analysis?: SignalSpectrum | null;
 }
 
@@ -311,6 +367,7 @@ export function createSyntheticDemoInBrowser(
 export function autoDetectBandInBrowser(
   video: UploadResponse,
   roi: [number, number, number, number] | null,
+  effectiveFps?: number,
 ): Promise<{ f_low: number; f_high: number; peak_freq_hz: number | null; peak_bpm: number | null }> {
   return new Promise((resolve, reject) => {
     if (!video.browser_frames || !video.browser_width || !video.browser_height) {
@@ -353,7 +410,7 @@ export function autoDetectBandInBrowser(
       framesBuffers,
       width: video.browser_width,
       height: video.browser_height,
-      fps: video.fps,
+      fps: effectiveFps ?? video.fps,
       roi,
     };
     worker.postMessage(req, framesBuffers);

@@ -1,16 +1,30 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Crosshair, Eraser } from 'lucide-react';
-import { getServerFrameUrl, type EngineMode, type UploadResponse } from '../api/client';
+import { Crosshair, Eraser, MapPin, Ruler } from 'lucide-react';
+import {
+  getServerFrameUrl,
+  type EngineMode,
+  type ProbePoint,
+  type ScaleCalibration,
+  type UploadResponse,
+} from '../api/client';
 
 export type RoiBox = [number, number, number, number];
+type ToolMode = 'roi' | 'probes' | 'ruler';
+
+const PROBE_COLORS = ['#3b82f6', '#f59e0b', '#10b981', '#ec4899', '#8b5cf6', '#06b6d4'];
 
 interface RoiSelectorProps {
   video: UploadResponse;
   engineMode: EngineMode;
   roi: RoiBox | null;
   referenceFrame: number;
+  probePoints: ProbePoint[];
+  calibration: ScaleCalibration | null;
+  motionAxisDeg: number | null;
   onChange: (roi: RoiBox | null) => void;
   onReferenceFrameChange: (frameIdx: number) => void;
+  onProbePointsChange: (points: ProbePoint[]) => void;
+  onCalibrationChange: (cal: ScaleCalibration | null) => void;
 }
 
 interface Point {
@@ -23,22 +37,38 @@ export function RoiSelector({
   engineMode,
   roi,
   referenceFrame,
+  probePoints,
+  calibration,
+  motionAxisDeg,
   onChange,
   onReferenceFrameChange,
+  onProbePointsChange,
+  onCalibrationChange,
 }: RoiSelectorProps) {
   const refInputId = useId();
+  const rulerMmId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const browserFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const [toolMode, setToolMode] = useState<ToolMode>('roi');
   const [imageReady, setImageReady] = useState(false);
   const [dragStart, setDragStart] = useState<Point | null>(null);
   const [draftRoi, setDraftRoi] = useState<RoiBox | null>(null);
+  const [rulerPoints, setRulerPoints] = useState<[Point, Point] | null>(null);
+  const [draftRulerEnd, setDraftRulerEnd] = useState<Point | null>(null);
+  const [realMm, setRealMm] = useState<number>(calibration?.real_mm ?? 24);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
   });
+
+  useEffect(() => {
+    if (!calibration) {
+      setRulerPoints(null);
+    }
+  }, [calibration]);
 
   const hasBrowserFrames = Boolean(
     video.browser_frames && video.browser_frames.length > 0 && video.browser_width && video.browser_height,
@@ -102,6 +132,8 @@ export function RoiSelector({
   }, []);
 
   const activeRoi = draftRoi ?? roi;
+  const activeRuler: [Point, Point] | null =
+    dragStart && draftRulerEnd ? [dragStart, draftRulerEnd] : rulerPoints;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -128,19 +160,19 @@ export function RoiSelector({
 
     const w = canvasSize.width;
     const h = canvasSize.height;
+    const scaleX = w / video.width;
+    const scaleY = h / video.height;
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(source, 0, 0, w, h);
 
     if (activeRoi) {
       const [rx, ry, rw, rh] = activeRoi;
-      const scaleX = w / video.width;
-      const scaleY = h / video.height;
       const cx = rx * scaleX;
       const cy = ry * scaleY;
       const cw = rw * scaleX;
       const ch = rh * scaleY;
 
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
       ctx.beginPath();
       ctx.rect(0, 0, w, h);
       ctx.rect(cx, cy, cw, ch);
@@ -187,8 +219,118 @@ export function RoiSelector({
       ctx.fillText(label, badgeX + padX, badgeY + badgeH / 2);
     }
 
+    // Draw Calibration Ruler line
+    if (activeRuler) {
+      const [p1, p2] = activeRuler;
+      const x1 = p1.x * scaleX;
+      const y1 = p1.y * scaleY;
+      const x2 = p2.x * scaleX;
+      const y2 = p2.y * scaleY;
+
+      ctx.save();
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const [ex, ey] of [
+        [x1, y1],
+        [x2, y2],
+      ]) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      const pxDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const midX = 0.5 * (x1 + x2);
+      const midY = 0.5 * (y1 + y2) - 12;
+      const rLabel = `${pxDist.toFixed(1)}px = ${realMm}mm`;
+      ctx.font = '600 10px ui-monospace, monospace';
+      const m = ctx.measureText(rLabel);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.beginPath();
+      ctx.roundRect(midX - m.width / 2 - 5, Math.max(4, midY - 9), m.width + 10, 18, 4);
+      ctx.fill();
+      ctx.fillStyle = '#fbbf24';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(rLabel, midX - m.width / 2, Math.max(13, midY));
+      ctx.restore();
+    }
+
+    // Draw Virtual Sensor Pins
+    probePoints.forEach((p, idx) => {
+      const px = p.x * scaleX;
+      const py = p.y * scaleY;
+      const color = PROBE_COLORS[idx % PROBE_COLORS.length];
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(px, py, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.font = 'bold 10px ui-monospace, monospace';
+      const tw = ctx.measureText(p.label).width;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(px + 8, py - 9, tw + 8, 18, 4);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(p.label, px + 12, py);
+      ctx.restore();
+    });
+
+    // Draw Locked Motion Axis Indicator Badge
+    if (motionAxisDeg !== null) {
+      const cx = w - 28;
+      const cy = 28;
+      const rad = (motionAxisDeg * Math.PI) / 180;
+      const dx = Math.cos(rad) * 11;
+      const dy = Math.sin(rad) * 11;
+      ctx.save();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - dx, cy - dy);
+      ctx.lineTo(cx + dx, cy + dy);
+      ctx.stroke();
+      ctx.fillStyle = '#e0f2fe';
+      ctx.font = 'bold 9px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${Math.round(motionAxisDeg)}°`, cx, cy + 27);
+      ctx.restore();
+    }
+
     ctx.restore();
-  }, [activeRoi, canvasSize, imageReady, video.height, video.width, hasBrowserFrames, referenceFrame]);
+  }, [
+    activeRoi,
+    activeRuler,
+    probePoints,
+    motionAxisDeg,
+    realMm,
+    canvasSize,
+    imageReady,
+    video.height,
+    video.width,
+    hasBrowserFrames,
+    referenceFrame,
+  ]);
 
   const clientToVideoCoords = useCallback(
     (clientX: number, clientY: number): Point => {
@@ -221,16 +363,47 @@ export function RoiSelector({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
     const pt = clientToVideoCoords(e.clientX, e.clientY);
+
+    if (toolMode === 'probes') {
+      const hitRadius = Math.max(10, Math.round(Math.min(video.width, video.height) * 0.045));
+      const existingIdx = probePoints.findIndex(
+        (p) => Math.hypot(p.x - pt.x, p.y - pt.y) <= hitRadius,
+      );
+      if (existingIdx >= 0) {
+        const next = probePoints
+          .filter((_, i) => i !== existingIdx)
+          .map((p, idx) => ({ ...p, id: `p${idx + 1}`, label: `P${idx + 1}` }));
+        onProbePointsChange(next);
+        return;
+      }
+      if (probePoints.length >= 6) return;
+      const idx = probePoints.length;
+      const next: ProbePoint[] = [
+        ...probePoints,
+        { id: `p${idx + 1}`, label: `P${idx + 1}`, x: pt.x, y: pt.y },
+      ];
+      onProbePointsChange(next);
+      return;
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
     setDragStart(pt);
-    setDraftRoi([pt.x, pt.y, 0, 0]);
+    if (toolMode === 'roi') {
+      setDraftRoi([pt.x, pt.y, 0, 0]);
+    } else {
+      setDraftRulerEnd(pt);
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!dragStart) return;
     const pt = clientToVideoCoords(e.clientX, e.clientY);
-    setDraftRoi(normalizeRect(dragStart, pt));
+    if (toolMode === 'roi') {
+      setDraftRoi(normalizeRect(dragStart, pt));
+    } else if (toolMode === 'ruler') {
+      setDraftRulerEnd(pt);
+    }
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -239,49 +412,115 @@ export function RoiSelector({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     const pt = clientToVideoCoords(e.clientX, e.clientY);
-    const box = normalizeRect(dragStart, pt);
-    setDragStart(null);
-    setDraftRoi(null);
 
-    if (box[2] < 8 || box[3] < 8) {
-      return;
+    if (toolMode === 'roi') {
+      const box = normalizeRect(dragStart, pt);
+      setDragStart(null);
+      setDraftRoi(null);
+      if (box[2] < 8 || box[3] < 8) return;
+      onChange(box);
+    } else if (toolMode === 'ruler') {
+      const dist = Math.hypot(pt.x - dragStart.x, pt.y - dragStart.y);
+      const startPt = dragStart;
+      setDragStart(null);
+      setDraftRulerEnd(null);
+      if (dist < 6) return;
+      setRulerPoints([startPt, pt]);
+      onCalibrationChange({
+        px_distance: Number(dist.toFixed(2)),
+        real_mm: Math.max(0.1, realMm),
+      });
     }
-    onChange(box);
   };
 
   const maxFrameIdx = Math.max(0, video.frame_count - 1);
 
   return (
     <section
-      aria-label="Region of Interest selector"
+      aria-label="Region of Interest and Virtual Sensor selector"
       className="flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-5"
     >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Crosshair className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
-          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Target Region
-          </h2>
-          <span
-            className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-              roi
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-color)]'
-                : 'bg-[var(--bg-surface-muted)] text-[var(--text-muted)]'
-            }`}
-          >
-            {roi ? 'Object Lock Target' : 'Full Frame'}
-          </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl bg-[var(--bg-surface-muted)] p-1">
+            <button
+              type="button"
+              onClick={() => setToolMode('roi')}
+              aria-pressed={toolMode === 'roi'}
+              className={`inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                toolMode === 'roi'
+                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+              ROI Box
+            </button>
+            <button
+              type="button"
+              onClick={() => setToolMode('probes')}
+              aria-pressed={toolMode === 'probes'}
+              className={`inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                toolMode === 'probes'
+                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+              Sensors ({probePoints.length}/6)
+            </button>
+            <button
+              type="button"
+              onClick={() => setToolMode('ruler')}
+              aria-pressed={toolMode === 'ruler'}
+              className={`inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                toolMode === 'ruler'
+                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Ruler className="h-3.5 w-3.5" aria-hidden="true" />
+              Ruler
+            </button>
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onChange(null)}
-          disabled={!roi}
-          className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
-          Clear
-        </button>
+        <div className="flex items-center gap-1.5">
+          {toolMode === 'probes' && probePoints.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onProbePointsChange([])}
+              className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-color)]"
+            >
+              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear Pins
+            </button>
+          )}
+          {toolMode === 'ruler' && calibration && (
+            <button
+              type="button"
+              onClick={() => {
+                setRulerPoints(null);
+                onCalibrationChange(null);
+              }}
+              className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-color)]"
+            >
+              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear Ruler
+            </button>
+          )}
+          {toolMode === 'roi' && (
+            <button
+              type="button"
+              onClick={() => onChange(null)}
+              disabled={!roi}
+              className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
       <div
@@ -296,9 +535,40 @@ export function RoiSelector({
           onPointerUp={finishDrag}
           onPointerCancel={finishDrag}
           className="block h-full w-full cursor-crosshair touch-none"
-          aria-label="Drag on the frame to select a moving object or region of interest"
+          aria-label="Drag to draw ROI or ruler, or tap to drop virtual sensor pins"
         />
       </div>
+
+      {toolMode === 'ruler' && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 px-3 py-2 text-xs">
+          <div className="flex items-center gap-2">
+            <label htmlFor={rulerMmId} className="font-medium text-[var(--text-secondary)]">
+              Reference length (mm):
+            </label>
+            <input
+              id={rulerMmId}
+              type="number"
+              min={0.5}
+              max={10000}
+              step={0.5}
+              value={realMm}
+              onChange={(e) => {
+                const nextMm = Math.max(0.1, Number(e.target.value) || 1);
+                setRealMm(nextMm);
+                if (calibration) {
+                  onCalibrationChange({ ...calibration, real_mm: nextMm });
+                }
+              }}
+              className="w-20 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"
+            />
+          </div>
+          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+            {calibration
+              ? `${(calibration.px_distance / calibration.real_mm).toFixed(2)} px/mm (${((calibration.real_mm * 1000) / calibration.px_distance).toFixed(0)} µm/px)`
+              : 'Drag a line across a known object'}
+          </span>
+        </div>
+      )}
 
       {maxFrameIdx > 0 && (
         <div className="mt-3 flex items-center gap-3 text-xs text-[var(--text-muted)]">
@@ -322,8 +592,11 @@ export function RoiSelector({
       )}
 
       <p className="mt-2 text-xs text-[var(--text-muted)]">
-        Pick a crisp anchor frame and drag a box on a moving object (e.g., arm or wrist) to lock
-        onto it, or leave empty for full-frame stabilization.
+        {toolMode === 'probes'
+          ? 'Tap anywhere to drop virtual displacement/pulse sensor pins (tap a pin to remove). Compare amplitude & phase lag.'
+          : toolMode === 'ruler'
+            ? 'Drag a 2-point ruler over a known feature (e.g., 24 mm coin) to calibrate motion readout in micrometers (µm).'
+            : 'Pick a crisp anchor frame and drag a box on a moving object (e.g., arm or wrist), or leave empty for full-frame.'}
       </p>
     </section>
   );

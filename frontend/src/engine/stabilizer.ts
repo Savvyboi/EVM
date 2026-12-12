@@ -1358,3 +1358,189 @@ export function computeMotionMseRgba(
   }
   return count > 0 ? totalSq / count : 0;
 }
+
+function estimateStripTranslation2Dof(
+  refGray: Float32Array,
+  curGray: Float32Array,
+  width: number,
+  height: number,
+  y0: number,
+  y1: number,
+  maxShiftPx: number,
+): { dx: number; dy: number } {
+  const margin = Math.max(2, Math.floor(maxShiftPx));
+  const xMin = margin + 1;
+  const xMax = width - margin - 1;
+  const yStart = Math.max(1, y0);
+  const yEnd = Math.min(height - 1, y1);
+  if (xMax <= xMin + 4 || yEnd <= yStart + 2) return { dx: 0, dy: 0 };
+
+  let h00 = 0;
+  let h01 = 0;
+  let h11 = 0;
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const rv: number[] = [];
+  const ixs: number[] = [];
+  const iys: number[] = [];
+
+  for (let y = yStart; y < yEnd; y += 2) {
+    for (let x = xMin; x < xMax; x += 2) {
+      const idx = y * width + x;
+      const ix = 0.5 * (refGray[idx + 1] - refGray[idx - 1]);
+      const iy = 0.5 * (refGray[idx + width] - refGray[idx - width]);
+      if (ix * ix + iy * iy < 1e-4) continue;
+      xs.push(x);
+      ys.push(y);
+      rv.push(refGray[idx]);
+      ixs.push(ix);
+      iys.push(iy);
+      h00 += ix * ix;
+      h01 += ix * iy;
+      h11 += iy * iy;
+    }
+  }
+
+  h00 += 1e-3;
+  h11 += 1e-3;
+  const det = h00 * h11 - h01 * h01;
+  if (xs.length < 10 || Math.abs(det) < 1e-8) return { dx: 0, dy: 0 };
+
+  let dx = 0;
+  let dy = 0;
+  const nPts = xs.length;
+  for (let iter = 0; iter < 5; iter++) {
+    let sumErr = 0;
+    const errs = new Float32Array(nPts);
+    for (let k = 0; k < nPts; k++) {
+      const wx = Math.min(width - 1.001, Math.max(0, xs[k] + dx));
+      const wy = Math.min(height - 1.001, Math.max(0, ys[k] + dy));
+      const ix0 = Math.floor(wx);
+      const iy0 = Math.floor(wy);
+      const fx = wx - ix0;
+      const fy = wy - iy0;
+      const o = iy0 * width + ix0;
+      const val =
+        (1 - fx) * (1 - fy) * curGray[o] +
+        fx * (1 - fy) * curGray[o + 1] +
+        (1 - fx) * fy * curGray[o + width] +
+        fx * fy * curGray[o + width + 1];
+      const e = val - rv[k];
+      errs[k] = e;
+      sumErr += e;
+    }
+    const meanErr = sumErr / nPts;
+    let b0 = 0;
+    let b1 = 0;
+    for (let k = 0; k < nPts; k++) {
+      const e = errs[k] - meanErr;
+      b0 += ixs[k] * e;
+      b1 += iys[k] * e;
+    }
+    const stepX = (h11 * b0 - h01 * b1) / det;
+    const stepY = (h00 * b1 - h01 * b0) / det;
+    if (!Number.isFinite(stepX) || !Number.isFinite(stepY)) break;
+    dx = Math.max(-maxShiftPx, Math.min(maxShiftPx, dx - Math.max(-2, Math.min(2, stepX))));
+    dy = Math.max(-maxShiftPx, Math.min(maxShiftPx, dy - Math.max(-2, Math.min(2, stepY))));
+    if (Math.abs(stepX) < 0.01 && Math.abs(stepY) < 0.01) break;
+  }
+
+  return { dx, dy };
+}
+
+export function correctRollingShutterStripsFloat3(
+  framesRgbF3: Float32Array[],
+  width: number,
+  height: number,
+  refIdx = 0,
+  numStrips = 4,
+  maxShiftPx = 8,
+): Float32Array[] {
+  const nFrames = framesRgbF3.length;
+  if (nFrames < 2 || width < 24 || height < 24) {
+    return framesRgbF3;
+  }
+
+  const ref = Math.max(0, Math.min(nFrames - 1, Math.round(refIdx)));
+  const strips = Math.max(2, Math.min(8, numStrips));
+  const stripH = Math.max(6, Math.floor(height / strips));
+  const bounds: Array<{ y0: number; y1: number; yc: number }> = [];
+  for (let s = 0; s < strips; s++) {
+    const y0 = s * stripH;
+    const y1 = s === strips - 1 ? height : Math.min(height, (s + 1) * stripH);
+    if (y1 - y0 >= 6) {
+      bounds.push({ y0, y1, yc: 0.5 * (y0 + y1 - 1) });
+    }
+  }
+  if (bounds.length < 2) return framesRgbF3;
+
+  const refGray = float3RgbToGray255(framesRgbF3[ref], width, height);
+  const out: Float32Array[] = new Array(nFrames);
+  out[ref] = new Float32Array(framesRgbF3[ref]);
+
+  const rowDx = new Float32Array(height);
+  const rowDy = new Float32Array(height);
+
+  for (let t = 0; t < nFrames; t++) {
+    if (t === ref) continue;
+    const curGray = float3RgbToGray255(framesRgbF3[t], width, height);
+    const stripShifts = bounds.map((b) =>
+      estimateStripTranslation2Dof(refGray, curGray, width, height, b.y0, b.y1, maxShiftPx),
+    );
+
+    for (let y = 0; y < height; y++) {
+      if (y <= bounds[0].yc) {
+        rowDx[y] = stripShifts[0].dx;
+        rowDy[y] = stripShifts[0].dy;
+      } else if (y >= bounds[bounds.length - 1].yc) {
+        const last = stripShifts[stripShifts.length - 1];
+        rowDx[y] = last.dx;
+        rowDy[y] = last.dy;
+      } else {
+        let bIdx = 0;
+        while (bIdx < bounds.length - 2 && y > bounds[bIdx + 1].yc) bIdx++;
+        const b0 = bounds[bIdx];
+        const b1 = bounds[bIdx + 1];
+        const frac = (y - b0.yc) / Math.max(1e-4, b1.yc - b0.yc);
+        rowDx[y] = stripShifts[bIdx].dx * (1 - frac) + stripShifts[bIdx + 1].dx * frac;
+        rowDy[y] = stripShifts[bIdx].dy * (1 - frac) + stripShifts[bIdx + 1].dy * frac;
+      }
+    }
+
+    const src = framesRgbF3[t];
+    const warped = new Float32Array(src.length);
+    for (let y = 0; y < height; y++) {
+      const sy = Math.min(height - 1.0001, Math.max(0, y + rowDy[y]));
+      const y0i = Math.floor(sy);
+      const y1i = Math.min(height - 1, y0i + 1);
+      const fy = sy - y0i;
+      const dx = rowDx[y];
+
+      for (let x = 0; x < width; x++) {
+        const sx = Math.min(width - 1.0001, Math.max(0, x + dx));
+        const x0i = Math.floor(sx);
+        const x1i = Math.min(width - 1, x0i + 1);
+        const fx = sx - x0i;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+
+        const o00 = (y0i * width + x0i) * 3;
+        const o10 = (y0i * width + x1i) * 3;
+        const o01 = (y1i * width + x0i) * 3;
+        const o11 = (y1i * width + x1i) * 3;
+        const dst = (y * width + x) * 3;
+
+        warped[dst] = w00 * src[o00] + w10 * src[o10] + w01 * src[o01] + w11 * src[o11];
+        warped[dst + 1] =
+          w00 * src[o00 + 1] + w10 * src[o10 + 1] + w01 * src[o01 + 1] + w11 * src[o11 + 1];
+        warped[dst + 2] =
+          w00 * src[o00 + 2] + w10 * src[o10 + 2] + w01 * src[o01 + 2] + w11 * src[o11 + 2];
+      }
+    }
+    out[t] = warped;
+  }
+
+  return out;
+}

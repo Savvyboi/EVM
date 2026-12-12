@@ -6,6 +6,7 @@ from app.core.stabilizer import (
     compute_motion_mse,
     compute_object_transforms,
     compute_transforms,
+    correct_rolling_shutter_strips,
     refine_non_rigid_roi,
     unwarp_frames,
     unwarp_non_rigid_delta,
@@ -111,3 +112,36 @@ def test_moving_arm_object_stabilization_reduces_roi_mse_over_85_percent():
     unwarped_delta = unwarp_non_rigid_delta(dummy_delta, flows)
     assert unwarped_delta.shape == dummy_delta.shape
     assert np.allclose(unwarped_delta[0], dummy_delta[0])
+
+
+def test_rolling_shutter_strip_correction_reduces_row_wobble():
+    import cv2
+
+    h, w, n_frames = 120, 160, 18
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = (
+        0.5
+        + 0.25 * np.sin(xx * 0.14) * np.cos(yy * 0.12)
+        + 0.18 * np.sin((xx + yy) * 0.18)
+    ).astype(np.float32)
+    base_rgb = np.repeat(base[..., None], 3, axis=-1)
+
+    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    wobbled = np.empty((n_frames, h, w, 3), dtype=np.float32)
+    wobbled[0] = base_rgb
+    for t in range(1, n_frames):
+        # Row-dependent horizontal shear wobble (+-4.5 px top to bottom)
+        shear = (4.5 * np.sin(t * 0.8) * ((yy / max(1, h - 1)) - 0.5)).astype(np.float32)
+        wobbled[t] = cv2.remap(
+            base_rgb,
+            grid_x + shear,
+            grid_y,
+            interpolation=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+    mse_before = compute_motion_mse(wobbled, crop_margin=16)
+    corrected = correct_rolling_shutter_strips(wobbled, ref_idx=0, num_strips=4, max_shift_px=7.0)
+    mse_after = compute_motion_mse(corrected, crop_margin=16)
+    assert mse_before > 8.0
+    assert mse_after < mse_before * 0.25, f"Rolling shutter MSE reduction too low: {mse_before:.2f} -> {mse_after:.2f}"

@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ChevronDown,
+  Compass,
   Hand,
   Loader2,
   Play,
@@ -28,6 +29,7 @@ interface GoalChip {
   id: string;
   label: string;
   mode: 'color' | 'motion';
+  motion_algorithm?: 'riesz' | 'acceleration' | 'linear';
   f_low: number;
   f_high: number;
   alpha: number;
@@ -35,6 +37,7 @@ interface GoalChip {
   chrom_attenuation: number;
   pyramid_levels: number;
   lambda_c: number;
+  stabilize?: boolean;
   tracking_mode?: 'global' | 'object_track';
 }
 
@@ -50,11 +53,13 @@ const GOAL_CHIPS: GoalChip[] = [
     chrom_attenuation: 1.0,
     pyramid_levels: 4,
     lambda_c: 16,
+    stabilize: true,
   },
   {
     id: 'breathing',
     label: 'Breathing',
     mode: 'motion',
+    motion_algorithm: 'riesz',
     f_low: 0.2,
     f_high: 0.5,
     alpha: 25,
@@ -62,11 +67,13 @@ const GOAL_CHIPS: GoalChip[] = [
     chrom_attenuation: 0.1,
     pyramid_levels: 4,
     lambda_c: 16,
+    stabilize: true,
   },
   {
     id: 'arm_tremor',
     label: 'Arm / Tremor',
     mode: 'motion',
+    motion_algorithm: 'riesz',
     f_low: 1.5,
     f_high: 4.5,
     alpha: 22,
@@ -74,12 +81,14 @@ const GOAL_CHIPS: GoalChip[] = [
     chrom_attenuation: 0.1,
     pyramid_levels: 4,
     lambda_c: 16,
+    stabilize: true,
     tracking_mode: 'object_track',
   },
   {
     id: 'vibration',
     label: 'Vibration',
     mode: 'motion',
+    motion_algorithm: 'riesz',
     f_low: 5.0,
     f_high: 11.5,
     alpha: 15,
@@ -87,6 +96,21 @@ const GOAL_CHIPS: GoalChip[] = [
     chrom_attenuation: 0.1,
     pyramid_levels: 4,
     lambda_c: 16,
+    stabilize: true,
+  },
+  {
+    id: 'messy_accel',
+    label: 'Messy Scene',
+    mode: 'motion',
+    motion_algorithm: 'acceleration',
+    f_low: 1.5,
+    f_high: 5.0,
+    alpha: 20,
+    filter_type: 'butterworth',
+    chrom_attenuation: 0.1,
+    pyramid_levels: 4,
+    lambda_c: 16,
+    stabilize: false,
   },
 ];
 
@@ -125,13 +149,18 @@ export function ControlPanel({
   isProcessing,
 }: ControlPanelProps) {
   const baseId = useId();
-  const nyquist = Math.max(0.5, video.fps / 2);
+  const effectiveFps = params.capture_fps_override ?? video.fps;
+  const nyquist = Math.max(0.5, effectiveFps / 2);
   const maxFreqSlider = Math.max(0.5, Number((nyquist - 0.05).toFixed(2)));
 
   const matchedGoal = GOAL_CHIPS.find((goal) => {
     const clamped = clampPresetFrequencies(goal.f_low, goal.f_high, nyquist);
+    const algoMatch = goal.motion_algorithm
+      ? params.motion_algorithm === goal.motion_algorithm
+      : true;
     return (
       params.mode === goal.mode &&
+      algoMatch &&
       params.alpha === goal.alpha &&
       Math.abs(params.f_low - clamped.f_low) < 0.011 &&
       Math.abs(params.f_high - clamped.f_high) < 0.011
@@ -155,6 +184,7 @@ export function ControlPanel({
     onChange({
       ...params,
       mode: goal.mode,
+      motion_algorithm: goal.motion_algorithm ?? params.motion_algorithm,
       f_low,
       f_high,
       alpha: goal.alpha,
@@ -162,7 +192,7 @@ export function ControlPanel({
       chrom_attenuation: goal.chrom_attenuation,
       pyramid_levels: goal.pyramid_levels,
       lambda_c: goal.lambda_c,
-      stabilize: true,
+      stabilize: goal.stabilize ?? true,
       tracking_mode: nextTracking,
     });
   };
@@ -226,6 +256,19 @@ export function ControlPanel({
     }
   };
 
+  const handleCaptureFpsChange = (val: string) => {
+    const nextOverride = val === 'auto' ? null : Number(val);
+    const nextEff = nextOverride ?? video.fps;
+    const nextNyq = Math.max(0.5, nextEff / 2);
+    const clamped = clampPresetFrequencies(params.f_low, params.f_high, nextNyq);
+    onChange({
+      ...params,
+      capture_fps_override: nextOverride,
+      f_low: clamped.f_low,
+      f_high: clamped.f_high,
+    });
+  };
+
   const stabChoice = !params.stabilize
     ? 'off'
     : params.tracking_mode === 'object_track'
@@ -238,6 +281,8 @@ export function ControlPanel({
       : job?.status === 'completed'
         ? 'border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-text)]'
         : 'border-[var(--border-subtle)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]';
+
+  const axisDeg = params.motion_axis_deg ?? null;
 
   return (
     <section
@@ -253,13 +298,14 @@ export function ControlPanel({
         </div>
         <span className="text-[11px] text-[var(--text-muted)]">
           Max {maxFreqSlider.toFixed(1)} Hz
+          {params.capture_fps_override ? ` (${params.capture_fps_override} fps)` : ''}
         </span>
       </div>
 
       {/* Quick Goal Chips */}
       <div className="flex flex-col gap-1.5">
         <span className="text-xs font-medium text-[var(--text-secondary)]">Goal</span>
-        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
           {GOAL_CHIPS.map((goal) => {
             const active = matchedGoal?.id === goal.id;
             return (
@@ -268,7 +314,7 @@ export function ControlPanel({
                 type="button"
                 onClick={() => handleGoalClick(goal)}
                 aria-pressed={active}
-                className={`min-h-[38px] cursor-pointer rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                className={`min-h-[38px] cursor-pointer rounded-xl border px-2 py-1.5 text-xs font-semibold transition ${
                   active
                     ? 'border-[var(--accent-color)] bg-[var(--accent-soft)] text-[var(--accent-color)]'
                     : 'border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] hover:border-[var(--accent-color)] hover:text-[var(--text-primary)]'
@@ -507,7 +553,7 @@ export function ControlPanel({
       {/* Collapsible Advanced Settings */}
       <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50">
         <summary className="flex min-h-[42px] cursor-pointer list-none items-center justify-between px-3.5 py-2 text-xs font-semibold text-[var(--text-secondary)] select-none hover:text-[var(--text-primary)]">
-          <span>Advanced Settings</span>
+          <span>Advanced Settings &amp; Messy-Video Tools</span>
           <ChevronDown
             className="h-4 w-4 transition-transform group-open:rotate-180"
             aria-hidden="true"
@@ -515,7 +561,7 @@ export function ControlPanel({
         </summary>
 
         <div className="flex flex-col gap-4 border-t border-[var(--border-subtle)] px-3.5 py-3.5">
-          {/* Signal Mode Override */}
+          {/* Signal Mode & Algorithm */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <span className="text-xs font-medium text-[var(--text-secondary)]">
@@ -551,7 +597,7 @@ export function ControlPanel({
               </div>
             </div>
 
-            {params.mode === 'motion' && (
+            {params.mode === 'motion' ? (
               <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor={`${baseId}-motion-algo`}
@@ -565,20 +611,149 @@ export function ControlPanel({
                   onChange={(e) =>
                     onChange({
                       ...params,
-                      motion_algorithm: e.target.value as 'riesz' | 'linear',
+                      motion_algorithm: e.target.value as 'riesz' | 'acceleration' | 'linear',
                     })
                   }
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
                 >
                   <option value="riesz">Phase-Based Riesz (Cleaner)</option>
+                  <option value="acceleration">Acceleration (Messy / No Track)</option>
                   <option value="linear">Classic Linear Laplacian</option>
+                </select>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor={`${baseId}-rppg-method`}
+                  className="text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  rPPG Pulse Extractor
+                </label>
+                <select
+                  id={`${baseId}-rppg-method`}
+                  value={params.rppg_method ?? 'pos'}
+                  onChange={(e) =>
+                    onChange({
+                      ...params,
+                      rppg_method: e.target.value as 'pos' | 'chrom' | 'yiq',
+                    })
+                  }
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
+                >
+                  <option value="pos">POS (Motion-Robust)</option>
+                  <option value="chrom">CHROM (Glare-Robust)</option>
+                  <option value="yiq">Classic YIQ</option>
                 </select>
               </div>
             )}
           </div>
 
-          {/* Stabilization & Exposure Options */}
+          {/* Axial / Directional Riesz Phase Lock */}
+          {params.mode === 'motion' && params.motion_algorithm === 'riesz' && (
+            <div className="flex flex-col gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                  <Compass className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+                  Directional Axis Lock
+                </span>
+                <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                  {axisDeg === null ? 'All Directions' : `${Math.round(axisDeg)}°`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {[
+                  { label: 'All', val: null },
+                  { label: 'Vert (90°)', val: 90 },
+                  { label: 'Horiz (0°)', val: 0 },
+                  { label: 'Diag (45°)', val: 45 },
+                ].map((opt) => {
+                  const active = axisDeg === opt.val;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => onChange({ ...params, motion_axis_deg: opt.val })}
+                      aria-pressed={active}
+                      className={`cursor-pointer rounded-md border px-1.5 py-1 text-[11px] font-semibold transition ${
+                        active
+                          ? 'border-[var(--accent-color)] bg-[var(--accent-soft)] text-[var(--accent-color)]'
+                          : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {axisDeg !== null && (
+                <input
+                  aria-label="Motion lock angle in degrees"
+                  type="range"
+                  min={0}
+                  max={180}
+                  step={5}
+                  value={axisDeg}
+                  onChange={(e) => onChange({ ...params, motion_axis_deg: Number(e.target.value) })}
+                  className="w-full"
+                />
+              )}
+            </div>
+          )}
+
+          {/* Messy Video & Signal Checkboxes */}
           <div className="flex flex-col gap-2">
+            <label
+              htmlFor={`${baseId}-outlier`}
+              className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+            >
+              <input
+                id={`${baseId}-outlier`}
+                type="checkbox"
+                className="visually-hidden h-4 w-4"
+                checked={params.reject_outlier_frames ?? true}
+                onChange={(e) =>
+                  onChange({ ...params, reject_outlier_frames: e.target.checked })
+                }
+              />
+              <span>Reject &amp; Interpolate Blurry / Glitched Frames</span>
+            </label>
+
+            {params.mode === 'motion' && (
+              <label
+                htmlFor={`${baseId}-deblock`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-deblock`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.deblock_denoise ?? true}
+                  onChange={(e) =>
+                    onChange({ ...params, deblock_denoise: e.target.checked })
+                  }
+                />
+                <span>Compression Deblock &amp; Noise-Floor Gate</span>
+              </label>
+            )}
+
+            {params.stabilize && (
+              <label
+                htmlFor={`${baseId}-rolling`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-rolling`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.rolling_shutter_correction ?? false}
+                  onChange={(e) =>
+                    onChange({ ...params, rolling_shutter_correction: e.target.checked })
+                  }
+                />
+                <span>Rolling-Shutter Strip De-Wobble</span>
+              </label>
+            )}
+
             {params.stabilize && params.mode === 'motion' && (
               <label
                 htmlFor={`${baseId}-bandsplit`}
@@ -616,21 +791,39 @@ export function ControlPanel({
             )}
 
             {params.mode === 'color' && (
-              <label
-                htmlFor={`${baseId}-exposure`}
-                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
-              >
-                <input
-                  id={`${baseId}-exposure`}
-                  type="checkbox"
-                  className="visually-hidden h-4 w-4"
-                  checked={params.compensate_exposure}
-                  onChange={(e) =>
-                    onChange({ ...params, compensate_exposure: e.target.checked })
-                  }
-                />
-                <span>Compensate Camera Exposure Flicker</span>
-              </label>
+              <>
+                <label
+                  htmlFor={`${baseId}-skinmask`}
+                  className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+                >
+                  <input
+                    id={`${baseId}-skinmask`}
+                    type="checkbox"
+                    className="visually-hidden h-4 w-4"
+                    checked={params.skin_mask_only ?? true}
+                    onChange={(e) =>
+                      onChange({ ...params, skin_mask_only: e.target.checked })
+                    }
+                  />
+                  <span>Auto Skin-Mask Pulse Isolation</span>
+                </label>
+
+                <label
+                  htmlFor={`${baseId}-exposure`}
+                  className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+                >
+                  <input
+                    id={`${baseId}-exposure`}
+                    type="checkbox"
+                    className="visually-hidden h-4 w-4"
+                    checked={params.compensate_exposure}
+                    onChange={(e) =>
+                      onChange({ ...params, compensate_exposure: e.target.checked })
+                    }
+                  />
+                  <span>Compensate Camera Exposure Flicker</span>
+                </label>
+              </>
             )}
 
             {params.roi !== null && (
@@ -656,7 +849,7 @@ export function ControlPanel({
             )}
           </div>
 
-          {/* Filter & Levels */}
+          {/* Filter, Slow-Mo FPS & Pyramid Settings */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <label
@@ -678,6 +871,26 @@ export function ControlPanel({
               >
                 <option value="butterworth">Butterworth IIR</option>
                 <option value="ideal">Ideal FFT</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${baseId}-slowmo`}
+                className="text-xs font-medium text-[var(--text-secondary)]"
+              >
+                Capture FPS (Slow-Mo Override)
+              </label>
+              <select
+                id={`${baseId}-slowmo`}
+                value={params.capture_fps_override ? String(params.capture_fps_override) : 'auto'}
+                onChange={(e) => handleCaptureFpsChange(e.target.value)}
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
+              >
+                <option value="auto">Auto ({video.fps.toFixed(0)} fps)</option>
+                <option value="60">60 fps</option>
+                <option value="120">120 fps Slow-Mo</option>
+                <option value="240">240 fps Slow-Mo</option>
               </select>
             </div>
 

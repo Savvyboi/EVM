@@ -213,6 +213,12 @@ def _process_job_worker(job_id: str, video_id: str, params: EVMParams) -> None:
         max_w = None if params.full_resolution else DEFAULT_MAX_PREVIEW_WIDTH
         frames_bgr, fps, orig_size = read_video_frames(video["path"], max_width=max_w)
 
+        effective_fps = (
+            float(params.capture_fps_override)
+            if params.capture_fps_override is not None
+            else float(fps)
+        )
+
         cfg = EVMConfig(
             mode=params.mode,
             alpha=params.alpha,
@@ -228,6 +234,17 @@ def _process_job_worker(job_id: str, video_id: str, params: EVMParams) -> None:
             output_stabilized=params.output_stabilized,
             roi=tuple(params.roi) if params.roi is not None else None,
             motion_algorithm=params.motion_algorithm,
+            motion_axis_deg=params.motion_axis_deg,
+            deblock_denoise=params.deblock_denoise,
+            reject_outlier_frames=params.reject_outlier_frames,
+            rolling_shutter_correction=params.rolling_shutter_correction,
+            rppg_method=params.rppg_method,
+            skin_mask_only=params.skin_mask_only,
+            capture_fps_override=params.capture_fps_override,
+            probe_points=[p.model_dump() for p in params.probe_points]
+            if params.probe_points
+            else None,
+            calibration=params.calibration.model_dump() if params.calibration else None,
             band_split_stabilization=params.band_split_stabilization,
             compensate_exposure=params.compensate_exposure,
             reference_frame=params.reference_frame,
@@ -243,7 +260,7 @@ def _process_job_worker(job_id: str, video_id: str, params: EVMParams) -> None:
 
         out_frames, metrics = run_evm_pipeline(
             frames_bgr,
-            fps=fps,
+            fps=effective_fps,
             config=cfg,
             orig_size=orig_size,
             progress_cb=on_progress,
@@ -384,13 +401,14 @@ def start_processing(video_id: str, params: EVMParams) -> JobCreateResponse:
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
 
-    nyquist = video["fps"] / 2.0
+    effective_fps = float(params.capture_fps_override or video["fps"])
+    nyquist = effective_fps / 2.0
     if params.f_high >= nyquist:
         raise HTTPException(
             status_code=422,
             detail=(
                 f"High cutoff frequency ({params.f_high} Hz) must be below "
-                f"Nyquist limit ({nyquist:.2f} Hz for {video['fps']:.2f} FPS)."
+                f"Nyquist limit ({nyquist:.2f} Hz for {effective_fps:.2f} FPS)."
             ),
         )
 
