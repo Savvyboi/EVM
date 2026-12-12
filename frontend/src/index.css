@@ -1,0 +1,312 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  /* Brand accent tokens */
+  --brand-accent-light: #2563eb;
+  --brand-accent-dark: #60a5fa;
+  --accent-color: var(--brand-accent-light);
+
+  --accent-hover-light: #1d4ed8;
+  --accent-hover-dark: #93c5fd;
+  --accent-hover: var(--accent-hover-light);
+
+  --accent-text-light: #ffffff;
+  --accent-text-dark: #091326;
+  --accent-text: var(--accent-text-light);
+
+  --accent-soft-light: rgba(37, 99, 235, 0.1);
+  --accent-soft-dark: rgba(96, 165, 250, 0.16);
+  --accent-soft: var(--accent-soft-light);
+
+  /* Semantic surface & text tokens (light defaults) */
+  --bg-canvas-light: #f8fafc;
+  --bg-canvas-dark: #090d16;
+  --bg-canvas: var(--bg-canvas-light);
+
+  --bg-surface-light: #ffffff;
+  --bg-surface-dark: #111827;
+  --bg-surface: var(--bg-surface-light);
+
+  --bg-surface-muted-light: #f1f5f9;
+  --bg-surface-muted-dark: #1e293b;
+  --bg-surface-muted: var(--bg-surface-muted-light);
+
+  --bg-surface-elevated-light: #ffffff;
+  --bg-surface-elevated-dark: #172033;
+  --bg-surface-elevated: var(--bg-surface-elevated-light);
+
+  --text-primary-light: #0f172a;
+  --text-primary-dark: #f1f5f9;
+  --text-primary: var(--text-primary-light);
+
+  --text-secondary-light: #334155;
+  --text-secondary-dark: #cbd5e1;
+  --text-secondary: var(--text-secondary-light);
+
+  --text-muted-light: #64748b;
+  --text-muted-dark: #94a3b8;
+  --text-muted: var(--text-muted-light);
+
+  --border-subtle-light: #e2e8f0;
+  --border-subtle-dark: #1e293b;
+  --border-subtle: var(--border-subtle-light);
+
+  --border-strong-light: #cbd5e1;
+  --border-strong-dark: #334155;
+  --border-strong: var(--border-strong-light);
+
+  --danger-bg-light: #fef2f2;
+  --danger-bg-dark: rgba(127, 29, 29, 0.35);
+  --danger-bg: var(--danger-bg-light);
+
+  --danger-border-light: #fecaca;
+  --danger-border-dark: rgba(248, 113, 113, 0.4);
+  --danger-border: var(--danger-border-light);
+
+  --danger-text-light: #b91c1c;
+  --danger-text-dark: #fca5a5;
+  --danger-text: var(--danger-text-light);
+
+  --warning-bg-light: #fffbeb;
+  --warning-bg-dark: rgba(120, 53, 15, 0.35);
+  --warning-bg: var(--warning-bg-light);
+
+  --warning-border-light: #fde68a;
+  --warning-border-dark: rgba(251, 191, 36, 0.35);
+  --warning-border: var(--warning-border-light);
+
+  --warning-text-light: #b45309;
+  --warning-text-dark: #fcd34d;
+  --warning-text: var(--warning-text-light);
+
+  --success-bg-light: #ecfdf5;
+  --success-bg-dark: rgba(6, 78, 59, 0.35);
+  --success-bg: var(--success-bg-light);
+
+  --success-border-light: #a7f3d0;
+  --success-border-dark: rgba(52, 211, 153, 0.35);
+  --success-border: var(--success-border-light);
+
+  --success-text-light: #047857;
+  --success-text-dark: #6ee7b7;
+  --success-text: var(--success-text-light);
+
+  --scrollbar-track-light: #f1f5f9;
+  --scrollbar-track-dark: #0f172a;
+  --scrollbar-track: var(--scrollbar-track-light);
+
+  --scrollbar-thumb-light: #94a3b8;
+  --scrollbar-thumb-dark: #475569;
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+
+  /* Fallback for browsers without light-dark() support */
+  @media (prefers-color-scheme: dark) {
+    --accent-color: var(--brand-accent-dark);
+    --accent-hover: var(--accent-hover-dark);
+    --accent-text: var(--accent-text-dark);
+    --accent-soft: var(--accent-soft-dark);
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-surface: var(--bg-surface-dark);
+    --bg-surface-muted: var(--bg-surface-muted-dark);
+    --bg-surface-elevated: var(--bg-surface-elevated-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-secondary: var(--text-secondary-dark);
+    --text-muted: var(--text-muted-dark);
+    --border-subtle: var(--border-subtle-dark);
+    --border-strong: var(--border-strong-dark);
+    --danger-bg: var(--danger-bg-dark);
+    --danger-border: var(--danger-border-dark);
+    --danger-text: var(--danger-text-dark);
+    --warning-bg: var(--warning-bg-dark);
+    --warning-border: var(--warning-border-dark);
+    --warning-text: var(--warning-text-dark);
+    --success-bg: var(--success-bg-dark);
+    --success-border: var(--success-border-dark);
+    --success-text: var(--success-text-dark);
+    --scrollbar-track: var(--scrollbar-track-dark);
+    --scrollbar-thumb: var(--scrollbar-thumb-dark);
+  }
+
+  /* Modern light-dark() enhancement */
+  @supports (color: light-dark(white, black)) {
+    --accent-color: light-dark(var(--brand-accent-light), var(--brand-accent-dark));
+    --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
+    --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
+    --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+    --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+    --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+    --bg-surface-muted: light-dark(var(--bg-surface-muted-light), var(--bg-surface-muted-dark));
+    --bg-surface-elevated: light-dark(var(--bg-surface-elevated-light), var(--bg-surface-elevated-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+    --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+    --danger-border: light-dark(var(--danger-border-light), var(--danger-border-dark));
+    --danger-text: light-dark(var(--danger-text-light), var(--danger-text-dark));
+    --warning-bg: light-dark(var(--warning-bg-light), var(--warning-bg-dark));
+    --warning-border: light-dark(var(--warning-border-light), var(--warning-border-dark));
+    --warning-text: light-dark(var(--warning-text-light), var(--warning-text-dark));
+    --success-bg: light-dark(var(--success-bg-light), var(--success-bg-dark));
+    --success-border: light-dark(var(--success-border-light), var(--success-border-dark));
+    --success-text: light-dark(var(--success-text-light), var(--success-text-dark));
+    --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+    --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+  }
+
+  accent-color: var(--accent-color);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Native controls spacing and accessibility */
+input[type="range"],
+input[type="checkbox"],
+progress {
+  accent-color: var(--accent-color);
+}
+
+/* Fallback styles for browsers without accent-color support */
+@supports not (accent-color: auto) {
+  input[type="checkbox"].visually-hidden {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
+
+  label.checkbox-label {
+    position: relative;
+    padding-left: 1.75rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  input[type="checkbox"].visually-hidden + span::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 1.125rem;
+    height: 1.125rem;
+    border: 2px solid var(--border-strong);
+    background: var(--bg-surface);
+    border-radius: 4px;
+    box-sizing: border-box;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+
+  input[type="checkbox"].visually-hidden:focus-visible + span::before {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  input[type="checkbox"].visually-hidden:checked + span::before {
+    background-color: var(--accent-color);
+    border-color: var(--accent-color);
+  }
+
+  input[type="checkbox"].visually-hidden:checked + span::after {
+    content: "✓";
+    position: absolute;
+    left: 0.22rem;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--accent-text);
+    font-weight: 700;
+    font-size: 0.8rem;
+    line-height: 1;
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  input[type="range"]::-webkit-slider-runnable-track {
+    width: 100%;
+    height: 6px;
+    background: var(--border-strong);
+    border-radius: 9999px;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 16px;
+    width: 16px;
+    border-radius: 9999px;
+    background: var(--accent-color);
+    border: 2px solid var(--bg-surface);
+    margin-top: -5px;
+    cursor: pointer;
+  }
+
+  input[type="range"]::-moz-range-track {
+    width: 100%;
+    height: 6px;
+    background: var(--border-strong);
+    border-radius: 9999px;
+  }
+
+  input[type="range"]::-moz-range-thumb {
+    height: 16px;
+    width: 16px;
+    border: 2px solid var(--bg-surface);
+    border-radius: 9999px;
+    background: var(--accent-color);
+    cursor: pointer;
+  }
+
+  input[type="range"]::-moz-range-progress {
+    background-color: var(--accent-color);
+    height: 6px;
+    border-radius: 9999px;
+  }
+
+  progress {
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    appearance: none;
+    border: none;
+    background: var(--bg-surface-muted);
+    height: 8px;
+    border-radius: 9999px;
+    overflow: hidden;
+  }
+
+  progress::-webkit-progress-bar {
+    background-color: var(--bg-surface-muted);
+    border-radius: 9999px;
+  }
+
+  progress::-webkit-progress-value {
+    background-color: var(--accent-color);
+    border-radius: 9999px;
+  }
+
+  progress::-moz-progress-bar {
+    background-color: var(--accent-color);
+    border-radius: 9999px;
+  }
+}
