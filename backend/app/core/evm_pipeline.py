@@ -18,8 +18,11 @@ from app.core.pyramids import (
 )
 from app.core.stabilizer import (
     compute_motion_mse,
+    compute_object_transforms,
     compute_transforms,
+    refine_non_rigid_roi,
     unwarp_frames,
+    unwarp_non_rigid_delta,
     warp_frames,
 )
 from app.core.temporal_filter import apply_temporal_filter
@@ -39,7 +42,8 @@ class EVMConfig:
     chrom_attenuation: float = 0.1
     filter_type: Literal["butterworth", "ideal"] = "butterworth"
     stabilize: bool = True
-    tracking_mode: Literal["global", "roi_crop"] = "global"
+    tracking_mode: Literal["global", "object_track", "roi_crop"] = "global"
+    non_rigid_refinement: bool = True
     output_stabilized: bool = True
     roi: tuple[int, int, int, int] | None = None
 
@@ -83,6 +87,48 @@ def _feather_mask(height: int, width: int, feather_px: int = 8) -> np.ndarray:
     wy[:f] = ramp
     wy[-f:] = ramp[::-1]
     return (wy[:, None] * wx[None, :])[..., None]
+
+
+def _elliptical_foreground_mask(
+    roi_frame0_bgr: np.ndarray, feather_px: int = 6
+) -> np.ndarray:
+    """Build a smooth elliptical + foreground-affinity feather mask for object tracking."""
+    rh, rw = roi_frame0_bgr.shape[:2]
+    rect_feather = _feather_mask(rh, rw, feather_px=feather_px)[..., 0]
+
+    yy, xx = np.mgrid[0:rh, 0:rw].astype(np.float32)
+    cx = (rw - 1) * 0.5
+    cy = (rh - 1) * 0.5
+    rx_rad = max(1.0, rw * 0.5)
+    ry_rad = max(1.0, rh * 0.5)
+    r_norm = np.sqrt(((xx - cx) / rx_rad) ** 2 + ((yy - cy) / ry_rad) ** 2)
+    ellipse_w = np.clip((1.0 - r_norm) / 0.14, 0.0, 1.0)
+
+    border_ring = r_norm > 0.96
+    if np.count_nonzero(border_ring) >= 8 and np.any(r_norm <= 0.60):
+        roi_f = roi_frame0_bgr.astype(np.float32)
+        bg_pts = roi_f[border_ring]
+        if len(bg_pts) > 160:
+            step = max(1, len(bg_pts) // 160)
+            bg_pts = bg_pts[::step][:160]
+        flat_roi = roi_f.reshape(-1, 3)
+        diff = flat_roi[:, None, :] - bg_pts[None, :, :]
+        min_dist = np.sqrt(np.min(np.sum(diff * diff, axis=-1), axis=1)).reshape(rh, rw)
+
+        center_p75 = float(np.percentile(min_dist[r_norm <= 0.60], 75))
+        if center_p75 >= 12.0:
+            low = min(8.0, center_p75 * 0.15)
+            high = max(low + 6.0, center_p75 * 0.35)
+            fg_aff = np.clip((min_dist - low) / (high - low), 0.0, 1.0)
+            fg_aff = np.maximum(fg_aff, (r_norm <= 0.45).astype(np.float32))
+            fg_aff = cv2.GaussianBlur(fg_aff.astype(np.float32), (5, 5), 1.5)
+        else:
+            fg_aff = np.ones((rh, rw), dtype=np.float32)
+    else:
+        fg_aff = np.ones((rh, rw), dtype=np.float32)
+
+    mask = np.clip(rect_feather * ellipse_w * fg_aff, 0.0, 1.0)
+    return mask[..., None].astype(np.float32)
 
 
 def _compute_color_delta_yiq(
@@ -204,21 +250,57 @@ def run_evm_pipeline(
     mse_before: float | None = None
     mse_after: float | None = None
     reduction_pct: float | None = None
+    stabilization_scope: Literal["frame", "roi"] | None = None
+    tracked_boxes: list[list[float]] | None = None
     transforms: list[np.ndarray] | None = None
+    non_rigid_flows: list[np.ndarray] | None = None
+    refined_roi_bgr: np.ndarray | None = None
+
+    effective_mode = (
+        "global"
+        if (cfg.tracking_mode == "object_track" and (scaled_roi is None or not cfg.stabilize))
+        else cfg.tracking_mode
+    )
 
     if cfg.stabilize:
         report("stabilizing", 15.0, "Tracking motion and computing stabilization transforms")
-        mse_before = compute_motion_mse(frames_bgr)
-        transforms = compute_transforms(
-            frames_bgr,
-            roi=scaled_roi,
-            method="lk_affine",
-            progress_cb=lambda frac: report(
-                "stabilizing", 15.0 + 20.0 * frac, "Tracking keypoints across frames"
-            ),
+        mse_roi = (
+            scaled_roi
+            if (effective_mode in ("object_track", "roi_crop") and scaled_roi is not None)
+            else None
         )
-        stab_bgr = warp_frames(frames_bgr, transforms, border_mode=cv2.BORDER_REPLICATE)
-        mse_after = compute_motion_mse(stab_bgr)
+        stabilization_scope = "roi" if mse_roi is not None else "frame"
+        mse_before = compute_motion_mse(frames_bgr, roi=mse_roi)
+
+        if effective_mode == "object_track" and scaled_roi is not None:
+            transforms, tracked_boxes = compute_object_transforms(
+                frames_bgr,
+                roi=scaled_roi,
+                progress_cb=lambda frac: report(
+                    "stabilizing", 15.0 + 18.0 * frac, "Tracking target object across frames"
+                ),
+            )
+            stab_bgr = warp_frames(frames_bgr, transforms, border_mode=cv2.BORDER_REPLICATE)
+            rx, ry, rw, rh = scaled_roi
+            stab_roi_bgr = stab_bgr[:, ry : ry + rh, rx : rx + rw, :]
+            if cfg.non_rigid_refinement:
+                report("stabilizing", 35.0, "Refining non-rigid alignment inside ROI")
+                refined_roi_bgr, non_rigid_flows = refine_non_rigid_roi(stab_roi_bgr)
+                mse_after = compute_motion_mse(refined_roi_bgr, roi=(0, 0, rw, rh))
+            else:
+                mse_after = compute_motion_mse(stab_bgr, roi=mse_roi)
+        else:
+            transforms = compute_transforms(
+                frames_bgr,
+                roi=scaled_roi,
+                method="lk_affine",
+                progress_cb=lambda frac: report(
+                    "stabilizing", 15.0 + 20.0 * frac, "Tracking keypoints across frames"
+                ),
+            )
+            stab_bgr = warp_frames(frames_bgr, transforms, border_mode=cv2.BORDER_REPLICATE)
+            mse_after = compute_motion_mse(stab_bgr, roi=mse_roi)
+
         if mse_before > 1e-9:
             reduction_pct = round(max(0.0, (1.0 - mse_after / mse_before) * 100.0), 2)
         else:
@@ -227,41 +309,82 @@ def run_evm_pipeline(
         stab_bgr = frames_bgr
 
     report("filtering", 40.0, f"Running {cfg.mode} magnification ({cfg.filter_type})")
-    stab_yiq = bgr_to_yiq(stab_bgr)
 
-    if cfg.tracking_mode == "roi_crop" and scaled_roi is not None:
+    if effective_mode == "object_track" and scaled_roi is not None and transforms is not None:
         rx, ry, rw, rh = scaled_roi
-        roi_yiq = stab_yiq[:, ry : ry + rh, rx : rx + rw, :]
+        target_roi_bgr = (
+            refined_roi_bgr
+            if refined_roi_bgr is not None
+            else stab_bgr[:, ry : ry + rh, rx : rx + rw, :]
+        )
+        roi_yiq = bgr_to_yiq(target_roi_bgr)
         if cfg.mode == "color":
             roi_delta = _compute_color_delta_yiq(roi_yiq, fps=fps, cfg=cfg)
         else:
             roi_delta = _compute_motion_delta_yiq(roi_yiq, fps=fps, cfg=cfg)
-        feather = _feather_mask(rh, rw, feather_px=8)
-        delta_yiq = np.zeros_like(stab_yiq)
-        delta_yiq[:, ry : ry + rh, rx : rx + rw, :] = roi_delta * feather
-    else:
-        if cfg.mode == "color":
-            delta_yiq = _compute_color_delta_yiq(stab_yiq, fps=fps, cfg=cfg)
-        else:
-            delta_yiq = _compute_motion_delta_yiq(stab_yiq, fps=fps, cfg=cfg)
+        feather = _elliptical_foreground_mask(target_roi_bgr[0], feather_px=6)
 
-    report("filtering", 75.0, "Compositing magnified signal")
-    if not cfg.stabilize or cfg.output_stabilized or transforms is None:
-        out_bgr = yiq_to_bgr(stab_yiq + delta_yiq)
+        report("filtering", 75.0, "Compositing magnified signal")
+        if cfg.output_stabilized:
+            roi_mag_f32 = np.clip(yiq_to_rgb(roi_yiq + roi_delta)[..., ::-1], 0.0, 1.0)
+            stab_roi_f32 = stab_bgr[:, ry : ry + rh, rx : rx + rw, :].astype(np.float32) / 255.0
+            blended_roi_f32 = stab_roi_f32 * (1.0 - feather) + roi_mag_f32 * feather
+            out_bgr = stab_bgr.copy()
+            out_bgr[:, ry : ry + rh, rx : rx + rw, :] = np.rint(
+                np.clip(blended_roi_f32, 0.0, 1.0) * 255.0
+            ).astype(np.uint8)
+        else:
+            masked_delta_bgr = yiq_to_rgb(roi_delta * feather)[..., ::-1].astype(np.float32)
+            if non_rigid_flows is not None:
+                masked_delta_bgr = unwarp_non_rigid_delta(masked_delta_bgr, non_rigid_flows)
+            delta_bgr_full = np.zeros((n_frames, h, w, 3), dtype=np.float32)
+            delta_bgr_full[:, ry : ry + rh, rx : rx + rw, :] = masked_delta_bgr
+            unwarped_delta = unwarp_frames(
+                delta_bgr_full,
+                transforms,
+                border_mode=cv2.BORDER_CONSTANT,
+                border_value=0.0,
+            )
+            orig_f32 = frames_bgr.astype(np.float32) / 255.0
+            out_bgr = np.rint(np.clip(orig_f32 + unwarped_delta, 0.0, 1.0) * 255.0).astype(
+                np.uint8
+            )
     else:
-        # Un-stabilize ONLY the magnified delta to preserve sharp original frames
-        delta_rgb = yiq_to_rgb(delta_yiq)
-        delta_bgr = delta_rgb[..., ::-1].astype(np.float32)
-        unwarped_delta = unwarp_frames(
-            delta_bgr,
-            transforms,
-            border_mode=cv2.BORDER_CONSTANT,
-            border_value=0.0,
-        )
-        orig_f32 = frames_bgr.astype(np.float32) / 255.0
-        out_bgr = np.rint(np.clip(orig_f32 + unwarped_delta, 0.0, 1.0) * 255.0).astype(
-            np.uint8
-        )
+        stab_yiq = bgr_to_yiq(stab_bgr)
+
+        if effective_mode == "roi_crop" and scaled_roi is not None:
+            rx, ry, rw, rh = scaled_roi
+            roi_yiq = stab_yiq[:, ry : ry + rh, rx : rx + rw, :]
+            if cfg.mode == "color":
+                roi_delta = _compute_color_delta_yiq(roi_yiq, fps=fps, cfg=cfg)
+            else:
+                roi_delta = _compute_motion_delta_yiq(roi_yiq, fps=fps, cfg=cfg)
+            feather = _feather_mask(rh, rw, feather_px=8)
+            delta_yiq = np.zeros_like(stab_yiq)
+            delta_yiq[:, ry : ry + rh, rx : rx + rw, :] = roi_delta * feather
+        else:
+            if cfg.mode == "color":
+                delta_yiq = _compute_color_delta_yiq(stab_yiq, fps=fps, cfg=cfg)
+            else:
+                delta_yiq = _compute_motion_delta_yiq(stab_yiq, fps=fps, cfg=cfg)
+
+        report("filtering", 75.0, "Compositing magnified signal")
+        if not cfg.stabilize or cfg.output_stabilized or transforms is None:
+            out_bgr = yiq_to_bgr(stab_yiq + delta_yiq)
+        else:
+            # Un-stabilize ONLY the magnified delta to preserve sharp original frames
+            delta_rgb = yiq_to_rgb(delta_yiq)
+            delta_bgr = delta_rgb[..., ::-1].astype(np.float32)
+            unwarped_delta = unwarp_frames(
+                delta_bgr,
+                transforms,
+                border_mode=cv2.BORDER_CONSTANT,
+                border_value=0.0,
+            )
+            orig_f32 = frames_bgr.astype(np.float32) / 255.0
+            out_bgr = np.rint(np.clip(orig_f32 + unwarped_delta, 0.0, 1.0) * 255.0).astype(
+                np.uint8
+            )
 
     elapsed = round(time.perf_counter() - t_start, 3)
     metrics = {
@@ -271,5 +394,7 @@ def run_evm_pipeline(
         "stabilization_mse_before": round(mse_before, 4) if mse_before is not None else None,
         "stabilization_mse_after": round(mse_after, 4) if mse_after is not None else None,
         "stabilization_reduction_pct": reduction_pct,
+        "stabilization_scope": stabilization_scope,
+        "tracked_boxes": tracked_boxes,
     }
     return out_bgr, metrics

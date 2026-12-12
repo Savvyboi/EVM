@@ -15,7 +15,7 @@ export type WorkerRequest =
     }
   | {
       type: 'synthetic';
-      signalType: 'color' | 'motion';
+      signalType: 'color' | 'motion' | 'moving_arm';
     };
 
 export type WorkerResponse =
@@ -38,6 +38,7 @@ export type WorkerResponse =
       fps: number;
       frameCount: number;
       durationSeconds: number;
+      defaultRoi?: [number, number, number, number];
     }
   | {
       type: 'error';
@@ -66,6 +67,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         fps: res.fps,
         frameCount: res.frameCount,
         durationSeconds: res.durationSeconds,
+        defaultRoi: res.defaultRoi,
       };
       self.postMessage(reply, buffers);
       return;

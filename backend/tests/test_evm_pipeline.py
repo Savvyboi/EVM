@@ -132,3 +132,98 @@ def test_unstabilized_output_mode_preserves_original_shake():
         )
     )
     assert bg_mse < 12.0, f"Unstabilized background diverged from original frames: MSE={bg_mse:.2f}"
+
+
+def test_moving_arm_object_track_amplifies_pulse_and_tracks_boxes():
+    frames, meta = generate_synthetic_frames(
+        duration_sec=5.0,
+        fps=30.0,
+        width=320,
+        height=240,
+        signal_type="moving_arm",
+        shake_amp=15.0,
+        seed=42,
+    )
+    fps = meta["fps"]
+    roi = tuple(meta["arm_roi_frame0"])
+    cfg = EVMConfig(
+        mode="color",
+        alpha=30.0,
+        f_low=1.0,
+        f_high=2.0,
+        pyramid_levels=4,
+        chrom_attenuation=1.0,
+        filter_type="ideal",
+        stabilize=True,
+        tracking_mode="object_track",
+        non_rigid_refinement=True,
+        output_stabilized=True,
+        roi=roi,
+    )
+
+    out_frames, metrics = run_evm_pipeline(frames, fps=fps, config=cfg)
+    assert out_frames.shape == frames.shape
+    assert metrics["stabilization_scope"] == "roi"
+    assert metrics["stabilization_reduction_pct"] > 85.0
+
+    tracked_boxes = metrics["tracked_boxes"]
+    assert tracked_boxes is not None
+    assert len(tracked_boxes) == len(frames)
+
+    boxes = np.asarray(tracked_boxes, dtype=np.float64)
+    gt_cx = 160.0 + np.asarray(meta["arm_tx"], dtype=np.float64)
+    gt_cy = 120.0 + np.asarray(meta["arm_ty"], dtype=np.float64)
+    assert float(np.max(np.abs(boxes[:, 0] - gt_cx))) < 2.5
+    assert float(np.max(np.abs(boxes[:, 1] - gt_cy))) < 2.5
+
+    # Sample red channel on the locked skin region right of the watchband (around x=175, y=120)
+    # Compare against the input red-channel pulse sampled along the ground-truth moving arm center
+    in_skin_red = np.array(
+        [
+            float(
+                np.mean(
+                    frames[
+                        t,
+                        int(round(gt_cy[t])) - 6 : int(round(gt_cy[t])) + 6,
+                        int(round(gt_cx[t])) + 8 : int(round(gt_cx[t])) + 24,
+                        2,
+                    ]
+                )
+            )
+            for t in range(len(frames))
+        ]
+    )
+    out_skin_red = np.mean(out_frames[:, 114:126, 168:184, 2], axis=(1, 2))
+
+    in_amp = _band_amplitude_at_freq(in_skin_red, fps, 1.5)
+    out_amp = _band_amplitude_at_freq(out_skin_red, fps, 1.5)
+    assert out_amp > in_amp * 4.0, (
+        f"Moving-arm 1.5 Hz pulse not amplified enough: {in_amp:.2f} -> {out_amp:.2f}"
+    )
+
+    # Also verify unstabilized output preserves original background and unwarps delta onto moving arm
+    cfg_unstab = EVMConfig(
+        mode="color",
+        alpha=30.0,
+        f_low=1.0,
+        f_high=2.0,
+        pyramid_levels=4,
+        chrom_attenuation=1.0,
+        filter_type="ideal",
+        stabilize=True,
+        tracking_mode="object_track",
+        non_rigid_refinement=True,
+        output_stabilized=False,
+        roi=roi,
+    )
+    out_unstab, _ = run_evm_pipeline(frames, fps=fps, config=cfg_unstab)
+    bg_mse = float(
+        np.mean(
+            (
+                out_unstab[:, 20:50, 20:50].astype(np.float32)
+                - frames[:, 20:50, 20:50].astype(np.float32)
+            )
+            ** 2
+        )
+    )
+    assert bg_mse < 2.0, f"Unstabilized background diverged: MSE={bg_mse:.2f}"

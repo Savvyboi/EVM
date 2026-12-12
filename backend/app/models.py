@@ -17,6 +17,7 @@ class UploadResponse(BaseModel):
     duration_seconds: float
     thumbnail_data_url: str
     original_url: str
+    default_roi: list[int] | None = None
 
 
 class EVMParams(BaseModel):
@@ -29,7 +30,8 @@ class EVMParams(BaseModel):
     chrom_attenuation: float = Field(0.1, ge=0.0, le=1.0)
     filter_type: Literal["butterworth", "ideal"] = "butterworth"
     stabilize: bool = True
-    tracking_mode: Literal["global", "roi_crop"] = "global"
+    tracking_mode: Literal["global", "object_track", "roi_crop"] = "global"
+    non_rigid_refinement: bool = True
     output_stabilized: bool = True
     roi: list[int] | None = None
     full_resolution: bool = False
@@ -53,7 +55,7 @@ class EVMParams(BaseModel):
 
 
 class SyntheticDemoRequest(BaseModel):
-    signal_type: Literal["color", "motion"] = "motion"
+    signal_type: Literal["color", "motion", "moving_arm"] = "motion"
 
 
 class JobCreateResponse(BaseModel):
@@ -68,6 +70,8 @@ class JobMetrics(BaseModel):
     stabilization_mse_before: float | None = None
     stabilization_mse_after: float | None = None
     stabilization_reduction_pct: float | None = None
+    stabilization_scope: Literal["frame", "roi"] | None = None
+    tracked_boxes: list[list[float]] | None = None
 
 
 class JobStatusResponse(BaseModel):

@@ -28,7 +28,6 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
     height: 0,
   });
 
-  // Load thumbnail image once per video thumbnail_data_url
   useEffect(() => {
     setImageReady(false);
     const img = new Image();
@@ -39,7 +38,6 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
     img.src = video.thumbnail_data_url;
   }, [video.thumbnail_data_url]);
 
-  // Keep canvas backing store synchronized with rendered CSS box * DPR
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -59,7 +57,6 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
 
   const activeRoi = draftRoi ?? roi;
 
-  // Draw frame + scrim + ROI rectangle
   useEffect(() => {
     const canvas = canvasRef.current;
     const img = imageRef.current;
@@ -95,14 +92,12 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
       const cw = rw * scaleX;
       const ch = rh * scaleY;
 
-      // Dark scrim outside ROI
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
       ctx.beginPath();
       ctx.rect(0, 0, w, h);
       ctx.rect(cx, cy, cw, ch);
       ctx.fill('evenodd');
 
-      // Accent border
       const computedAccent =
         getComputedStyle(document.documentElement).getPropertyValue('--accent-color').trim() ||
         '#3b82f6';
@@ -110,7 +105,6 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
       ctx.lineWidth = 2;
       ctx.strokeRect(cx, cy, cw, ch);
 
-      // Corner handles
       const handleSize = 8;
       ctx.fillStyle = '#ffffff';
       ctx.strokeStyle = computedAccent;
@@ -126,8 +120,7 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
         ctx.strokeRect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize);
       }
 
-      // Pixel coordinate badge
-      const label = `[${rx}, ${ry}, ${rw}, ${rh}]`;
+      const label = `${rw}×${rh}`;
       ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
       const metrics = ctx.measureText(label);
       const padX = 6;
@@ -211,32 +204,34 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
   return (
     <section
       aria-label="Region of Interest selector"
-      className="flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-xs"
+      className="flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-5"
     >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Crosshair className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            Tracking Region of Interest (ROI)
+            Target Region
           </h2>
+          <span
+            className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+              roi
+                ? 'bg-[var(--accent-soft)] text-[var(--accent-color)]'
+                : 'bg-[var(--bg-surface-muted)] text-[var(--text-muted)]'
+            }`}
+          >
+            {roi ? 'Object Lock Target' : 'Full Frame'}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          {roi && (
-            <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-xs font-medium text-[var(--accent-color)]">
-              [{roi.join(', ')}]
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => onChange(null)}
-            disabled={!roi}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
-            Clear / Full Frame
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => onChange(null)}
+          disabled={!roi}
+          className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+          Clear
+        </button>
       </div>
 
       <div
@@ -251,15 +246,13 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
           onPointerUp={finishDrag}
           onPointerCancel={finishDrag}
           className="block h-full w-full cursor-crosshair touch-none"
-          aria-label="Click and drag on the video frame to select a tracking region of interest"
+          aria-label="Drag on the frame to select a moving object or region of interest"
         />
       </div>
 
-      <p className="mt-3 text-xs leading-relaxed text-[var(--text-muted)]">
-        Click and drag over the target subject to define a tracking ROI. When set, stabilization
-        anchors feature tracking inside (or locks a tight crop onto) this region so background
-        camera jitter does not contaminate the magnified signal. Leave cleared for full-frame
-        stabilization.
+      <p className="mt-2.5 text-xs text-[var(--text-muted)]">
+        Drag a box on a moving object (e.g., arm or wrist) to lock onto it, or leave empty for
+        full-frame stabilization.
       </p>
     </section>
   );

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Columns2,
+  Crosshair,
   Download,
   Gauge,
   Loader2,
@@ -31,6 +32,30 @@ function formatSeconds(sec: number): string {
   return `${mins}:${rem.toFixed(1).padStart(4, '0')}`;
 }
 
+function drawTrackingReticle(
+  ctx: CanvasRenderingContext2D,
+  box: number[],
+): void {
+  const [cx, cy, w, h, angle] = box;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle || 0);
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 3]);
+  ctx.strokeRect(-w / 2, -h / 2, w, h);
+  ctx.setLineDash([]);
+
+  // Center crosshair
+  ctx.beginPath();
+  ctx.moveTo(-6, 0);
+  ctx.lineTo(6, 0);
+  ctx.moveTo(0, -6);
+  ctx.lineTo(0, 6);
+  ctx.stroke();
+  ctx.restore();
+}
+
 export function ComparisonPlayer({
   video,
   resultUrl,
@@ -51,7 +76,6 @@ export function ComparisonPlayer({
   const origRef = useRef<HTMLVideoElement>(null);
   const magRef = useRef<HTMLVideoElement>(null);
 
-  // Canvas refs for Browser Engine playback
   const origCanvasRef = useRef<HTMLCanvasElement>(null);
   const magCanvasRef = useRef<HTMLCanvasElement>(null);
   const wipeCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -63,6 +87,7 @@ export function ComparisonPlayer({
   const [duration, setDuration] = useState(video.duration_seconds || 0);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [loop, setLoop] = useState(true);
+  const [showTrackBox, setShowTrackBox] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -76,8 +101,10 @@ export function ComparisonPlayer({
     ? Math.min(video.browser_frames!.length, magnifiedFrames!.length)
     : 0;
   const canvasDuration = isBrowserFramesMode ? totalFrames / effectiveFps : duration;
+  const trackedBoxes = metrics?.tracked_boxes ?? null;
+  const hasTrackedBoxes = Boolean(trackedBoxes && trackedBoxes.length > 0);
 
-  // Offscreen scratch canvases for fast ImageData -> drawImage rendering
+  // Persistent offscreen canvases + reusable ImageData (zero per-frame GC allocations)
   const offscreenCanvases = useMemo(() => {
     if (!isBrowserFramesMode) return null;
     const origC = document.createElement('canvas');
@@ -86,11 +113,17 @@ export function ComparisonPlayer({
     const magC = document.createElement('canvas');
     magC.width = fWidth;
     magC.height = fHeight;
+    const origCtx = origC.getContext('2d');
+    const magCtx = magC.getContext('2d');
+    if (!origCtx || !magCtx) return null;
+
     return {
       origC,
-      origCtx: origC.getContext('2d'),
+      origCtx,
+      origImgData: origCtx.createImageData(fWidth, fHeight),
       magC,
-      magCtx: magC.getContext('2d'),
+      magCtx,
+      magImgData: magCtx.createImageData(fWidth, fHeight),
     };
   }, [isBrowserFramesMode, fWidth, fHeight]);
 
@@ -102,23 +135,28 @@ export function ComparisonPlayer({
       const magRgba = magnifiedFrames![idx];
       if (!origRgba || !magRgba) return;
 
-      const { origC, origCtx, magC, magCtx } = offscreenCanvases;
-      if (!origCtx || !magCtx) return;
+      const { origC, origCtx, origImgData, magC, magCtx, magImgData } = offscreenCanvases;
+      origImgData.data.set(origRgba);
+      origCtx.putImageData(origImgData, 0, 0);
+      magImgData.data.set(magRgba);
+      magCtx.putImageData(magImgData, 0, 0);
 
-      origCtx.putImageData(new ImageData(new Uint8ClampedArray(origRgba), fWidth, fHeight), 0, 0);
-      magCtx.putImageData(new ImageData(new Uint8ClampedArray(magRgba), fWidth, fHeight), 0, 0);
+      const box = showTrackBox && trackedBoxes ? trackedBoxes[idx] : undefined;
 
       if (viewMode === 'side_by_side') {
-        const c1 = origCanvasRef.current;
-        const c2 = magCanvasRef.current;
-        c1?.getContext('2d')?.drawImage(origC, 0, 0);
-        c2?.getContext('2d')?.drawImage(magC, 0, 0);
+        const oCtx = origCanvasRef.current?.getContext('2d');
+        if (oCtx) {
+          oCtx.drawImage(origC, 0, 0);
+          if (box) drawTrackingReticle(oCtx, box);
+        }
+        magCanvasRef.current?.getContext('2d')?.drawImage(magC, 0, 0);
       } else {
-        const cw = wipeCanvasRef.current;
-        const ctx = cw?.getContext('2d');
+        const ctx = wipeCanvasRef.current?.getContext('2d');
         if (ctx) {
           ctx.clearRect(0, 0, fWidth, fHeight);
           ctx.drawImage(origC, 0, 0);
+          if (box) drawTrackingReticle(ctx, box);
+
           const splitX = (wipePercent / 100) * fWidth;
           ctx.save();
           ctx.beginPath();
@@ -139,20 +177,21 @@ export function ComparisonPlayer({
       fHeight,
       viewMode,
       wipePercent,
+      showTrackBox,
+      trackedBoxes,
     ],
   );
 
-  // Render current frame whenever scrubbed, resized, or wipePercent changes
+  const currentFrameIdx = Math.min(
+    Math.max(0, Math.floor(currentTime * effectiveFps)),
+    Math.max(0, (trackedBoxes?.length ?? totalFrames) - 1),
+  );
+
   useEffect(() => {
     if (!isBrowserFramesMode) return;
-    const idx = Math.min(
-      Math.max(0, Math.floor(currentTime * effectiveFps)),
-      Math.max(0, totalFrames - 1),
-    );
-    drawBrowserFrameAt(idx);
-  }, [isBrowserFramesMode, currentTime, effectiveFps, totalFrames, drawBrowserFrameAt]);
+    drawBrowserFrameAt(currentFrameIdx);
+  }, [isBrowserFramesMode, currentFrameIdx, drawBrowserFrameAt]);
 
-  // RequestAnimationFrame loop for Browser Engine playback
   useEffect(() => {
     if (!isBrowserFramesMode || !isPlaying || totalFrames === 0) return;
 
@@ -187,7 +226,6 @@ export function ComparisonPlayer({
     return () => cancelAnimationFrame(rafId);
   }, [isBrowserFramesMode, isPlaying, playbackRate, loop, totalFrames, effectiveFps]);
 
-  // Reset when a new result arrives
   useEffect(() => {
     desiredTimeRef.current = 0;
     setCurrentTime(0);
@@ -206,7 +244,6 @@ export function ComparisonPlayer({
     }
   }, [resultUrl, magnifiedFrames, isBrowserFramesMode]);
 
-  // Sync HTML5 video elements in Server Engine mode
   useEffect(() => {
     if (isBrowserFramesMode) return;
     const v1 = origRef.current;
@@ -344,6 +381,10 @@ export function ComparisonPlayer({
     0.1,
     isBrowserFramesMode ? canvasDuration : duration || video.duration_seconds || 1,
   );
+  const activeServerBox =
+    !isBrowserFramesMode && showTrackBox && trackedBoxes
+      ? trackedBoxes[Math.min(currentFrameIdx, trackedBoxes.length - 1)]
+      : null;
 
   return (
     <section
@@ -354,14 +395,30 @@ export function ComparisonPlayer({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-[var(--text-primary)]">
-            Original vs. Magnified Comparison
+            Original vs. Magnified
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Synchronized frame-accurate playback with side-by-side or interactive wipe view.
+            Synchronized playback with side-by-side or split-screen wipe.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {hasTrackedBoxes && (
+            <button
+              type="button"
+              onClick={() => setShowTrackBox((prev) => !prev)}
+              aria-pressed={showTrackBox}
+              className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                showTrackBox
+                  ? 'border-[var(--success-border)] bg-[var(--success-bg)] text-[var(--success-text)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]'
+              }`}
+            >
+              <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+              Track Box
+            </button>
+          )}
+
           <div className="inline-flex rounded-xl bg-[var(--bg-surface-muted)] p-1">
             <button
               type="button"
@@ -387,7 +444,7 @@ export function ComparisonPlayer({
               }`}
             >
               <SplitSquareHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              Split Wipe
+              Wipe
             </button>
           </div>
 
@@ -401,12 +458,12 @@ export function ComparisonPlayer({
               {isExporting ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  Exporting Video...
+                  Exporting...
                 </>
               ) : (
                 <>
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Download Magnified MP4
+                  Download MP4
                 </>
               )}
             </button>
@@ -418,7 +475,7 @@ export function ComparisonPlayer({
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--accent-color)] px-3.5 py-2 text-xs font-semibold text-[var(--accent-text)] shadow-xs transition hover:bg-[var(--accent-hover)]"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                Download Magnified MP4
+                Download MP4
               </a>
             )
           )}
@@ -439,7 +496,7 @@ export function ComparisonPlayer({
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-black">
             <div className="flex items-center justify-between border-b border-white/10 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-200">
-              <span>Original Input</span>
+              <span>Original</span>
               <span className="font-mono text-[11px] text-slate-400">
                 {fWidth}&times;{fHeight}
               </span>
@@ -453,23 +510,46 @@ export function ComparisonPlayer({
                 className="block w-full bg-black object-contain"
               />
             ) : (
-              <video
-                ref={origRef}
-                src={video.original_url}
-                playsInline
-                muted
-                loop={loop}
-                onLoadedMetadata={handleLoadedMetadata}
-                onTimeUpdate={handleOrigTimeUpdate}
-                onEnded={handleEnded}
-                className="block aspect-video w-full bg-black object-contain"
-              />
+              <div className="relative aspect-video w-full bg-black">
+                <video
+                  ref={origRef}
+                  src={video.original_url}
+                  playsInline
+                  muted
+                  loop={loop}
+                  onLoadedMetadata={handleLoadedMetadata}
+                  onTimeUpdate={handleOrigTimeUpdate}
+                  onEnded={handleEnded}
+                  className="block h-full w-full object-contain"
+                />
+                {activeServerBox && (
+                  <svg
+                    viewBox={`0 0 ${fWidth} ${fHeight}`}
+                    className="pointer-events-none absolute inset-0 h-full w-full"
+                  >
+                    <g
+                      transform={`translate(${activeServerBox[0]}, ${activeServerBox[1]}) rotate(${((activeServerBox[4] || 0) * 180) / Math.PI})`}
+                    >
+                      <rect
+                        x={-activeServerBox[2] / 2}
+                        y={-activeServerBox[3] / 2}
+                        width={activeServerBox[2]}
+                        height={activeServerBox[3]}
+                        fill="none"
+                        stroke="#22c55e"
+                        strokeWidth={2}
+                        strokeDasharray="5 3"
+                      />
+                    </g>
+                  </svg>
+                )}
+              </div>
             )}
           </div>
 
           <div className="overflow-hidden rounded-xl border border-[var(--accent-color)] bg-black">
             <div className="flex items-center justify-between border-b border-white/10 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-100">
-              <span>Eulerian Magnified</span>
+              <span>Magnified</span>
               <span className="font-mono text-[11px] text-slate-400">
                 {metrics
                   ? `${metrics.processed_width}×${metrics.processed_height}`
@@ -675,7 +755,9 @@ export function ComparisonPlayer({
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 px-3.5 py-2.5">
             <span className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] uppercase">
               <Gauge className="h-3.5 w-3.5" aria-hidden="true" />
-              Stabilization Jitter (MSE)
+              {metrics.stabilization_scope === 'roi'
+                ? 'Target Jitter (ROI MSE)'
+                : 'Camera Shake (MSE)'}
             </span>
             {metrics.stabilization_mse_before !== null &&
             metrics.stabilization_mse_after !== null ? (

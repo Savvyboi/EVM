@@ -3,6 +3,7 @@ import {
   Activity,
   Camera,
   Film,
+  Hand,
   Info,
   Loader2,
   RefreshCw,
@@ -16,7 +17,7 @@ interface VideoUploaderProps {
   isLoading: boolean;
   loadingLabel: string | null;
   onUploadFile: (file: File) => void;
-  onLoadDemo: (signalType: 'motion' | 'color') => void;
+  onLoadDemo: (signalType: 'motion' | 'color' | 'moving_arm') => void;
   onResetVideo: () => void;
 }
 
@@ -125,7 +126,7 @@ export function VideoUploader({
         tabIndex={isLoading ? -1 : 0}
         aria-disabled={isLoading}
         aria-labelledby={`${fileInputId}-label`}
-        className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition sm:px-6 sm:py-10 ${
+        className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-7 text-center transition sm:px-6 sm:py-9 ${
           isDragging
             ? 'border-[var(--accent-color)] bg-[var(--accent-soft)]'
             : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)]/60 hover:border-[var(--accent-color)]'
@@ -158,16 +159,15 @@ export function VideoUploader({
         >
           {isLoading
             ? loadingLabel ?? 'Loading video...'
-            : 'Tap to choose a video or drag & drop'}
+            : 'Choose a video or drag & drop'}
         </h2>
         <p className="mt-1 max-w-md text-xs text-[var(--text-muted)] sm:text-sm">
-          Supports MP4, MOV, WebM, and phone camera clips. Handheld shake is automatically
-          stabilized before Eulerian magnification.
+          Reveal subtle pulse, breathing, or vibrations — even on handheld footage or a moving arm.
         </p>
       </div>
 
-      {/* Mobile Camera Capture + Synthetic Demo Benchmarks */}
-      <div className="mt-4 flex flex-col items-stretch justify-between gap-3 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center">
+      {/* Primary Mobile Actions + Demo Benchmarks */}
+      <div className="mt-4 flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <input
             ref={cameraInputRef}
@@ -189,29 +189,53 @@ export function VideoUploader({
             className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent-color)] px-4 py-2.5 text-xs font-semibold text-[var(--accent-text)] shadow-xs transition hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
           >
             <Camera className="h-4 w-4" aria-hidden="true" />
-            Record with Camera
+            Record Video
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-4 py-2.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
+          >
+            <Upload className="h-4 w-4" aria-hidden="true" />
+            Choose Video
           </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span className="w-full text-[11px] font-medium tracking-wide text-[var(--text-muted)] uppercase sm:w-auto">
+            Try demo:
+          </span>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => onLoadDemo('moving_arm')}
+            className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
+          >
+            <Hand className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+            Moving Arm
+          </button>
+
           <button
             type="button"
             disabled={isLoading}
             onClick={() => onLoadDemo('motion')}
-            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
+            className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
           >
-            <Waves className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
-            Shaky Motion Demo (2 Hz)
+            <Waves className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+            Motion (2 Hz)
           </button>
 
           <button
             type="button"
             disabled={isLoading}
             onClick={() => onLoadDemo('color')}
-            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
+            className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
           >
-            <Activity className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
-            Shaky Pulse Demo (1.5 Hz)
+            <Activity className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+            Pulse (1.5 Hz)
           </button>
         </div>
       </div>

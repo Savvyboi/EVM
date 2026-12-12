@@ -18,6 +18,7 @@ async function exportWithWebCodecs(
 ): Promise<ExportedVideo> {
   const evenW = width % 2 === 0 ? width : width - 1;
   const evenH = height % 2 === 0 ? height : height - 1;
+  const bitrate = Math.max(800_000, Math.min(4_000_000, Math.round(evenW * evenH * fps * 0.25)));
 
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
@@ -38,14 +39,14 @@ async function exportWithWebCodecs(
     },
   });
 
-  const codecCandidates = ['avc1.42001f', 'avc1.42E01E', 'avc1.4d401f'];
+  const codecCandidates = ['avc1.42001f', 'avc1.42E01E', 'avc1.42001e', 'avc1.4d401f'];
   let chosenCodec: string | null = null;
   for (const codec of codecCandidates) {
     const support = await VideoEncoder.isConfigSupported({
       codec,
       width: evenW,
       height: evenH,
-      bitrate: 2_500_000,
+      bitrate,
       framerate: fps,
     });
     if (support.supported) {
@@ -61,7 +62,7 @@ async function exportWithWebCodecs(
     codec: chosenCodec,
     width: evenW,
     height: evenH,
-    bitrate: 2_500_000,
+    bitrate,
     framerate: fps,
   });
 

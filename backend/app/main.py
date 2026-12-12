@@ -63,7 +63,12 @@ def _encode_thumbnail_data_url(frame_bgr) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
-def _register_video(video_id: str, filename: str, path: Path) -> UploadResponse:
+def _register_video(
+    video_id: str,
+    filename: str,
+    path: Path,
+    default_roi: list[int] | None = None,
+) -> UploadResponse:
     info = probe_video(path)
     thumbnail_data_url = _encode_thumbnail_data_url(info["first_frame_bgr"])
     record = {
@@ -89,6 +94,7 @@ def _register_video(video_id: str, filename: str, path: Path) -> UploadResponse:
         duration_seconds=info["duration_seconds"],
         thumbnail_data_url=thumbnail_data_url,
         original_url=f"/api/videos/{video_id}/original",
+        default_roi=default_roi,
     )
 
 
@@ -125,6 +131,7 @@ def _process_job_worker(job_id: str, video_id: str, params: EVMParams) -> None:
             filter_type=params.filter_type,
             stabilize=params.stabilize,
             tracking_mode=params.tracking_mode,
+            non_rigid_refinement=params.non_rigid_refinement,
             output_stabilized=params.output_stabilized,
             roi=tuple(params.roi) if params.roi is not None else None,
         )
@@ -205,7 +212,7 @@ def create_synthetic_demo(body: SyntheticDemoRequest) -> UploadResponse:
     video_id = uuid.uuid4().hex
     filename = f"synthetic_{body.signal_type}_shaky.mp4"
     dest_path = UPLOAD_DIR / f"{video_id}.mp4"
-    save_synthetic_video(
+    meta = save_synthetic_video(
         dest_path,
         duration_sec=5.0,
         fps=30.0,
@@ -214,7 +221,13 @@ def create_synthetic_demo(body: SyntheticDemoRequest) -> UploadResponse:
         signal_type=body.signal_type,
         shake_amp=15.0,
     )
-    return _register_video(video_id=video_id, filename=filename, path=dest_path)
+    default_roi = meta.get("arm_roi_frame0") if body.signal_type == "moving_arm" else None
+    return _register_video(
+        video_id=video_id,
+        filename=filename,
+        path=dest_path,
+        default_roi=default_roi,
+    )
 
 
 @app.get("/api/videos/{video_id}/original")

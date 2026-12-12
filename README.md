@@ -11,12 +11,12 @@ The app automatically chooses the best engine available:
 
 1. **On-Device Browser Engine (`frontend/src/engine/`)** — Default on GitHub Pages and mobile browsers (iOS Safari & Android Chrome):
    - Runs **100% locally on your phone or browser** inside a dedicated Web Worker (`evm.worker.ts`) with zero server upload or `SharedArrayBuffer` dependency.
-   - **Stabilizer (`stabilizer.ts`)**: Coarse-to-fine 3-DOF Rigid Inverse-Compositional Lucas-Kanade (IC-LK) with Huber IRLS weighting and optional ROI tracking.
-   - **EVM (`evm.ts`)**: NTSC RGB ↔ YIQ conversion, Gaussian & Laplacian pyramids, exact-length Bluestein FFT ideal bandpass & 2nd-order zero-phase Butterworth `filtfilt`, Wu et al. spatial-wavelength attenuation, feathered ROI Crop & Lock, and inverse delta unwarping.
-   - **Mobile Video I/O (`videoDecode.ts`, `videoExport.ts`)**: Camera capture (`capture="environment"`), memory-safe downscaled frame extraction, smooth Canvas2D side-by-side / wipe playback, and WebCodecs (`mp4-muxer`) / `MediaRecorder` MP4 export.
+   - **Stabilizer (`stabilizer.ts`)**: Coarse-to-fine 4-DOF Similarity Inverse-Compositional Lucas-Kanade (IC-LK) with Huber IRLS weighting, illumination normalization, foreground-weighted ROI object tracking (for independently moving/rotating targets like an arm), and coarse regularized non-rigid mesh refinement.
+   - **EVM (`evm.ts`)**: NTSC RGB ↔ YIQ conversion, Gaussian & Laplacian pyramids, exact-length Bluestein FFT ideal bandpass & 2nd-order zero-phase Butterworth `filtfilt`, Wu et al. spatial-wavelength attenuation, elliptical foreground-affinity feathered ROI Crop & Lock / Moving Object tracking, and inverse delta unwarping.
+   - **Mobile Video I/O (`videoDecode.ts`, `videoExport.ts`)**: Camera capture (`capture="environment"`), memory-safe downscaled frame extraction, smooth Canvas2D side-by-side / wipe playback with live tracking reticle overlay, and WebCodecs (`mp4-muxer`) / `MediaRecorder` MP4 export.
 
 2. **Local Python API Engine (`backend/`)** — Automatically used when running the FastAPI server locally:
-   - **FastAPI + OpenCV + NumPy/SciPy + FFmpeg (`libx264`)**: Supports full-resolution video processing via Shi-Tomasi + forward-backward LK optical flow (`stabilizer.py`), Gaussian/Laplacian pyramids (`pyramids.py`), temporal filters (`temporal_filter.py`), and H.264 MP4 streaming (`main.py`).
+   - **FastAPI + OpenCV + NumPy/SciPy + FFmpeg (`libx264`)**: Supports full-resolution video processing via Shi-Tomasi + forward-backward LK optical flow (`stabilizer.py`), Moving-Object 4-DOF similarity tracking + Farneback coarse non-rigid refinement, Gaussian/Laplacian pyramids (`pyramids.py`), temporal filters (`temporal_filter.py`), and H.264 MP4 streaming (`main.py`).
 
 ## Prerequisites (Local Development)
 

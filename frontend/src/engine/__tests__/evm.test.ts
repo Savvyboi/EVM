@@ -11,6 +11,7 @@ import {
 } from '../evm';
 import {
   computeMotionMseRgba,
+  computeObjectTransforms,
   computeRigidTransforms,
   warpRgbaFrames,
 } from '../stabilizer';
@@ -82,7 +83,6 @@ describe('Browser EVM Engine', () => {
 
     for (const fn of [idealBandpassVolume, butterworthBandpassVolume]) {
       const out = fn(vol, fps, 1.0, 2.1);
-      // Correlation on interior samples [15..80]
       let dot = 0;
       let nA = 0;
       let nB = 0;
@@ -137,6 +137,7 @@ describe('Browser EVM Engine', () => {
       filter_type: 'ideal',
       stabilize: true,
       tracking_mode: 'global',
+      non_rigid_refinement: true,
       output_stabilized: true,
       roi: null,
       full_resolution: false,
@@ -191,6 +192,7 @@ describe('Browser EVM Engine', () => {
       filter_type: 'butterworth',
       stabilize: true,
       tracking_mode: 'roi_crop',
+      non_rigid_refinement: true,
       output_stabilized: true,
       roi: [100, 60, 120, 120],
       full_resolution: false,
@@ -223,5 +225,78 @@ describe('Browser EVM Engine', () => {
     const inAmp = bandAmplitudeAtFreq(sampleEdge(syn.framesRgba), syn.fps, 2.0);
     const outAmp = bandAmplitudeAtFreq(sampleEdge(magnifiedFramesRgba), syn.fps, 2.0);
     expect(outAmp).toBeGreaterThan(inAmp * 3.0);
+  });
+
+  it('stabilizes an independently moving arm (>85% ROI MSE reduction) and magnifies its 1.5 Hz pulse', () => {
+    const syn = generateSyntheticRgbaFrames({
+      durationSec: 4.0,
+      fps: 24,
+      width: 320,
+      height: 240,
+      signalType: 'moving_arm',
+      seed: 42,
+    });
+    expect(syn.defaultRoi).toBeDefined();
+    const roi = syn.defaultRoi!;
+
+    const mseBefore = computeMotionMseRgba(syn.framesRgba, syn.width, syn.height, 24, roi);
+    const { transforms, trackedBoxes } = computeObjectTransforms(
+      syn.framesRgba,
+      syn.width,
+      syn.height,
+      roi,
+    );
+    const stab = warpRgbaFrames(syn.framesRgba, syn.width, syn.height, transforms);
+    const mseAfter = computeMotionMseRgba(stab, syn.width, syn.height, 24, roi);
+    const reduction = 1 - mseAfter / mseBefore;
+    expect(reduction).toBeGreaterThan(0.85);
+    expect(trackedBoxes.length).toBe(syn.frameCount);
+
+    const params: EVMParams = {
+      mode: 'color',
+      alpha: 45,
+      f_low: 1.0,
+      f_high: 2.0,
+      pyramid_levels: 4,
+      lambda_c: 16,
+      chrom_attenuation: 1.0,
+      filter_type: 'ideal',
+      stabilize: true,
+      tracking_mode: 'object_track',
+      non_rigid_refinement: true,
+      output_stabilized: true,
+      roi,
+      full_resolution: false,
+    };
+
+    const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
+      syn.framesRgba,
+      syn.width,
+      syn.height,
+      syn.fps,
+      params,
+    );
+
+    expect(metrics.stabilization_scope).toBe('roi');
+    expect(metrics.stabilization_reduction_pct).toBeGreaterThan(85);
+    expect(metrics.tracked_boxes?.length).toBe(syn.frameCount);
+
+    // Measure 1.5 Hz red-channel pulse right on the stabilized arm center [145..175, 112..128]
+    const sampleArmCenter = (frames: Uint8ClampedArray[]) =>
+      frames.map((f) => {
+        let sum = 0;
+        let count = 0;
+        for (let y = 112; y < 128; y++) {
+          for (let x = 145; x < 175; x++) {
+            sum += f[(y * 320 + x) * 4];
+            count++;
+          }
+        }
+        return sum / count;
+      });
+
+    const inAmp = bandAmplitudeAtFreq(sampleArmCenter(stab), syn.fps, 1.5);
+    const outAmp = bandAmplitudeAtFreq(sampleArmCenter(magnifiedFramesRgba), syn.fps, 1.5);
+    expect(outAmp).toBeGreaterThan(inAmp * 4.0);
   });
 });

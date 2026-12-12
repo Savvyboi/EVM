@@ -1,6 +1,6 @@
 /**
  * Browser-native video frame decoder using HTMLVideoElement + Canvas2D.
- * Works on iOS Safari and Android Chrome without SharedArrayBuffer or WASM.
+ * Fixes i=0 seeked hangs, mobile VFR frame stalls, and Infinity WebM durations.
  */
 
 export interface DecodedVideoFrames {
@@ -31,22 +31,33 @@ export function frameRgbaToDataUrl(
   return canvas.toDataURL('image/jpeg', 0.9);
 }
 
-function waitForEvent(el: EventTarget, eventName: string, errorEvent = 'error'): Promise<void> {
+function waitForEventWithTimeout(
+  el: EventTarget,
+  eventName: string,
+  timeoutMs = 3000,
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve(false); // timed out gracefully
+    }, timeoutMs);
+
     const onOk = () => {
       cleanup();
-      resolve();
+      resolve(true);
     };
     const onErr = () => {
       cleanup();
       reject(new Error(`Media element failed while waiting for ${eventName}`));
     };
     const cleanup = () => {
+      window.clearTimeout(timer);
       el.removeEventListener(eventName, onOk);
-      el.removeEventListener(errorEvent, onErr);
+      el.removeEventListener('error', onErr);
     };
+
     el.addEventListener(eventName, onOk, { once: true });
-    el.addEventListener(errorEvent, onErr, { once: true });
+    el.addEventListener('error', onErr, { once: true });
   });
 }
 
@@ -69,9 +80,20 @@ export async function decodeVideoFile(
   video.playsInline = true;
   video.preload = 'auto';
   video.src = objectUrl;
+  video.load();
 
   try {
-    await waitForEvent(video, 'loadedmetadata');
+    if (video.readyState < 1) {
+      const okMeta = await waitForEventWithTimeout(video, 'loadedmetadata', 6000);
+      if (!okMeta) {
+        throw new Error('Timed out reading video metadata. Try an MP4/MOV clip.');
+      }
+    }
+    if (video.readyState < 2) {
+      // Wait briefly for first frame to be decoded
+      await waitForEventWithTimeout(video, 'loadeddata', 2500);
+    }
+
     const origWidth = video.videoWidth || 320;
     const origHeight = video.videoHeight || 240;
     const rawDuration =
@@ -98,22 +120,37 @@ export async function decodeVideoFile(
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-    const framesRgba: Uint8ClampedArray[] = new Array(frameCount);
+    const framesRgba: Uint8ClampedArray[] = [];
     let thumbnailDataUrl = '';
 
     for (let i = 0; i < frameCount; i++) {
       const t = Math.min(Math.max(0, i / effectiveFps), Math.max(0, rawDuration - 0.01));
-      video.currentTime = t;
-      await waitForEvent(video, 'seeked');
+      const alreadyAtFrame = Math.abs(video.currentTime - t) < 1e-4 && video.readyState >= 2;
+      if (!alreadyAtFrame) {
+        const seekWait = waitForEventWithTimeout(video, 'seeked', 3000);
+        video.currentTime = t;
+        const okSeek = await seekWait;
+        if (!okSeek && framesRgba.length > 0) {
+          // Graceful stop on truncated/corrupt tail frame instead of hanging forever
+          break;
+        }
+      }
+
       ctx.drawImage(video, 0, 0, procW, procH);
       const data = ctx.getImageData(0, 0, procW, procH).data;
-      framesRgba[i] = new Uint8ClampedArray(data);
+      framesRgba.push(new Uint8ClampedArray(data));
       if (i === 0) {
         thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.9);
       }
       options.onProgress?.(Math.round(((i + 1) / frameCount) * 100));
     }
 
+    if (framesRgba.length === 0) {
+      throw new Error('Could not decode any frames from this video.');
+    }
+
+    const actualCount = framesRgba.length;
+    const actualDuration = actualCount / effectiveFps;
     const clippedNotice =
       rawDuration > maxDurationSec + 0.25
         ? `Clipped to first ${maxDurationSec.toFixed(0)}s (${procW}×${procH} @ ${effectiveFps.toFixed(0)} fps) for mobile memory safety.`
@@ -126,8 +163,8 @@ export async function decodeVideoFile(
       origWidth,
       origHeight,
       fps: Number(effectiveFps.toFixed(2)),
-      frameCount,
-      durationSeconds: Number(usedDuration.toFixed(3)),
+      frameCount: actualCount,
+      durationSeconds: Number(actualDuration.toFixed(3)),
       thumbnailDataUrl,
       clippedNotice,
     };

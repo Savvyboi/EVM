@@ -2,15 +2,18 @@ import { useId } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
+  Hand,
   Loader2,
   Play,
   SlidersHorizontal,
   Waves,
 } from 'lucide-react';
-import type { EVMParams, JobStatusResponse, UploadResponse } from '../api/client';
+import type { EngineMode, EVMParams, JobStatusResponse, UploadResponse } from '../api/client';
 
 interface ControlPanelProps {
   video: UploadResponse;
+  engineMode: EngineMode;
   params: EVMParams;
   onChange: (next: EVMParams) => void;
   onRun: () => void;
@@ -18,7 +21,7 @@ interface ControlPanelProps {
   isProcessing: boolean;
 }
 
-interface PresetOption {
+interface GoalChip {
   id: string;
   label: string;
   mode: 'color' | 'motion';
@@ -29,16 +32,17 @@ interface PresetOption {
   chrom_attenuation: number;
   pyramid_levels: number;
   lambda_c: number;
+  tracking_mode?: 'global' | 'object_track';
 }
 
-const PRESETS: PresetOption[] = [
+const GOAL_CHIPS: GoalChip[] = [
   {
-    id: 'human_pulse',
-    label: 'Human Pulse (Color, 0.8–2.0 Hz, α=40)',
+    id: 'pulse',
+    label: 'Pulse',
     mode: 'color',
     f_low: 0.8,
     f_high: 2.0,
-    alpha: 40,
+    alpha: 45,
     filter_type: 'ideal',
     chrom_attenuation: 1.0,
     pyramid_levels: 4,
@@ -46,7 +50,7 @@ const PRESETS: PresetOption[] = [
   },
   {
     id: 'breathing',
-    label: 'Breathing (Motion, 0.2–0.5 Hz, α=25)',
+    label: 'Breathing',
     mode: 'motion',
     f_low: 0.2,
     f_high: 0.5,
@@ -57,38 +61,27 @@ const PRESETS: PresetOption[] = [
     lambda_c: 16,
   },
   {
-    id: 'mechanical_vibration',
-    label: 'Mechanical Vibration (Motion, 5.0–15.0 Hz, α=15)',
+    id: 'arm_tremor',
+    label: 'Arm / Tremor',
+    mode: 'motion',
+    f_low: 1.5,
+    f_high: 4.5,
+    alpha: 22,
+    filter_type: 'butterworth',
+    chrom_attenuation: 0.1,
+    pyramid_levels: 4,
+    lambda_c: 16,
+    tracking_mode: 'object_track',
+  },
+  {
+    id: 'vibration',
+    label: 'Vibration',
     mode: 'motion',
     f_low: 5.0,
-    f_high: 15.0,
+    f_high: 11.5,
     alpha: 15,
     filter_type: 'butterworth',
     chrom_attenuation: 0.1,
-    pyramid_levels: 4,
-    lambda_c: 16,
-  },
-  {
-    id: 'synthetic_motion',
-    label: 'Synthetic Demo: Motion (Motion, 1.5–2.5 Hz, α=20)',
-    mode: 'motion',
-    f_low: 1.5,
-    f_high: 2.5,
-    alpha: 20,
-    filter_type: 'butterworth',
-    chrom_attenuation: 0.1,
-    pyramid_levels: 4,
-    lambda_c: 16,
-  },
-  {
-    id: 'synthetic_pulse',
-    label: 'Synthetic Demo: Pulse (Color, 1.0–2.0 Hz, α=50)',
-    mode: 'color',
-    f_low: 1.0,
-    f_high: 2.0,
-    alpha: 50,
-    filter_type: 'ideal',
-    chrom_attenuation: 1.0,
     pyramid_levels: 4,
     lambda_c: 16,
   },
@@ -99,7 +92,7 @@ function clampPresetFrequencies(
   fHigh: number,
   nyquist: number,
 ): { f_low: number; f_high: number } {
-  const maxSafe = Math.max(0.2, Number((nyquist - 0.05).toFixed(2)));
+  const maxSafe = Math.max(0.25, Number((nyquist - 0.05).toFixed(2)));
   const clampedHigh = Math.max(0.15, Math.min(fHigh, maxSafe));
   const clampedLow = Math.max(
     0.05,
@@ -111,8 +104,15 @@ function clampPresetFrequencies(
   };
 }
 
+function getStrengthBadge(alpha: number): string {
+  if (alpha < 18) return 'Subtle';
+  if (alpha <= 45) return 'Medium';
+  return 'Strong';
+}
+
 export function ControlPanel({
   video,
+  engineMode,
   params,
   onChange,
   onRun,
@@ -122,18 +122,83 @@ export function ControlPanel({
   const baseId = useId();
   const nyquist = Math.max(0.5, video.fps / 2);
   const maxFreqSlider = Math.max(0.5, Number((nyquist - 0.05).toFixed(2)));
-  const invalidBand = params.f_low >= params.f_high;
 
-  const matchedPreset = PRESETS.find((preset) => {
-    const clamped = clampPresetFrequencies(preset.f_low, preset.f_high, nyquist);
+  const matchedGoal = GOAL_CHIPS.find((goal) => {
+    const clamped = clampPresetFrequencies(goal.f_low, goal.f_high, nyquist);
     return (
-      params.mode === preset.mode &&
-      params.alpha === preset.alpha &&
+      params.mode === goal.mode &&
+      params.alpha === goal.alpha &&
       Math.abs(params.f_low - clamped.f_low) < 0.011 &&
-      Math.abs(params.f_high - clamped.f_high) < 0.011 &&
-      params.filter_type === preset.filter_type
+      Math.abs(params.f_high - clamped.f_high) < 0.011
     );
   });
+
+  const needsRoiForObject =
+    params.stabilize &&
+    (params.tracking_mode === 'object_track' || params.tracking_mode === 'roi_crop') &&
+    params.roi === null;
+
+  const handleGoalClick = (goal: GoalChip) => {
+    const { f_low, f_high } = clampPresetFrequencies(goal.f_low, goal.f_high, nyquist);
+    const nextTracking =
+      goal.tracking_mode === 'object_track' && params.roi !== null
+        ? 'object_track'
+        : params.roi !== null && params.tracking_mode === 'object_track'
+          ? 'object_track'
+          : goal.tracking_mode ?? params.tracking_mode;
+
+    onChange({
+      ...params,
+      mode: goal.mode,
+      f_low,
+      f_high,
+      alpha: goal.alpha,
+      filter_type: goal.filter_type,
+      chrom_attenuation: goal.chrom_attenuation,
+      pyramid_levels: goal.pyramid_levels,
+      lambda_c: goal.lambda_c,
+      stabilize: true,
+      tracking_mode: nextTracking,
+    });
+  };
+
+  const handleStabilizationSelect = (choice: 'global' | 'object_track' | 'off') => {
+    if (choice === 'off') {
+      onChange({ ...params, stabilize: false });
+    } else if (choice === 'object_track') {
+      onChange({ ...params, stabilize: true, tracking_mode: 'object_track' });
+    } else {
+      onChange({ ...params, stabilize: true, tracking_mode: 'global' });
+    }
+  };
+
+  const handleLowFreqChange = (nextLow: number) => {
+    const minGap = 0.05;
+    const clampedLow = Math.min(nextLow, Number((maxFreqSlider - minGap).toFixed(2)));
+    const nextHigh =
+      params.f_high <= clampedLow
+        ? Math.min(maxFreqSlider, Number((clampedLow + minGap).toFixed(2)))
+        : params.f_high;
+    onChange({
+      ...params,
+      f_low: Number(clampedLow.toFixed(2)),
+      f_high: Number(nextHigh.toFixed(2)),
+    });
+  };
+
+  const handleHighFreqChange = (nextHigh: number) => {
+    const minGap = 0.05;
+    const clampedHigh = Math.max(minGap + 0.05, nextHigh);
+    const nextLow =
+      params.f_low >= clampedHigh
+        ? Math.max(0.05, Number((clampedHigh - minGap).toFixed(2)))
+        : params.f_low;
+    onChange({
+      ...params,
+      f_low: Number(nextLow.toFixed(2)),
+      f_high: Number(clampedHigh.toFixed(2)),
+    });
+  };
 
   const handleModeSwitch = (mode: 'motion' | 'color') => {
     if (mode === params.mode) return;
@@ -151,31 +216,16 @@ export function ControlPanel({
         mode: 'color',
         filter_type: 'ideal',
         chrom_attenuation: 1.0,
-        alpha: 40,
+        alpha: 45,
       });
     }
   };
 
-  const handlePresetSelect = (presetId: string) => {
-    const preset = PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-    const { f_low, f_high } = clampPresetFrequencies(
-      preset.f_low,
-      preset.f_high,
-      nyquist,
-    );
-    onChange({
-      ...params,
-      mode: preset.mode,
-      f_low,
-      f_high,
-      alpha: preset.alpha,
-      filter_type: preset.filter_type,
-      chrom_attenuation: preset.chrom_attenuation,
-      pyramid_levels: preset.pyramid_levels,
-      lambda_c: preset.lambda_c,
-    });
-  };
+  const stabChoice = !params.stabilize
+    ? 'off'
+    : params.tracking_mode === 'object_track'
+      ? 'object_track'
+      : 'global';
 
   const statusToneClass =
     job?.status === 'failed'
@@ -187,114 +237,85 @@ export function ControlPanel({
   return (
     <section
       aria-label="Magnification controls"
-      className="flex flex-col gap-5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-xs"
+      className="flex flex-col gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-5"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <SlidersHorizontal className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-            EVM Parameters &amp; Stabilization
+            Magnification Setup
           </h2>
         </div>
-        <span className="text-xs text-[var(--text-muted)]">
-          Nyquist limit: {nyquist.toFixed(2)} Hz
+        <span className="text-[11px] text-[var(--text-muted)]">
+          Max {maxFreqSlider.toFixed(1)} Hz
         </span>
       </div>
 
-      {/* Mode toggle */}
-      <div className="grid grid-cols-2 gap-2 rounded-xl bg-[var(--bg-surface-muted)] p-1">
-        <button
-          type="button"
-          onClick={() => handleModeSwitch('motion')}
-          aria-pressed={params.mode === 'motion'}
-          className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition ${
-            params.mode === 'motion'
-              ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <Waves className="h-3.5 w-3.5" aria-hidden="true" />
-          Motion Magnification
-        </button>
-
-        <button
-          type="button"
-          onClick={() => handleModeSwitch('color')}
-          aria-pressed={params.mode === 'color'}
-          className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition ${
-            params.mode === 'color'
-              ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
-              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-          }`}
-        >
-          <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-          Color Magnification
-        </button>
-      </div>
-
-      {/* Presets */}
+      {/* Quick Goal Chips */}
       <div className="flex flex-col gap-1.5">
-        <label
-          htmlFor={`${baseId}-preset`}
-          className="text-xs font-medium text-[var(--text-secondary)]"
-        >
-          Preset Configuration
-        </label>
-        <select
-          id={`${baseId}-preset`}
-          value={matchedPreset?.id ?? 'custom'}
-          onChange={(e) => handlePresetSelect(e.target.value)}
-          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
-        >
-          <option value="custom" disabled>
-            Custom configuration
-          </option>
-          {PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.label}
-            </option>
-          ))}
-        </select>
+        <span className="text-xs font-medium text-[var(--text-secondary)]">Goal</span>
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+          {GOAL_CHIPS.map((goal) => {
+            const active = matchedGoal?.id === goal.id;
+            return (
+              <button
+                key={goal.id}
+                type="button"
+                onClick={() => handleGoalClick(goal)}
+                aria-pressed={active}
+                className={`min-h-[38px] cursor-pointer rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  active
+                    ? 'border-[var(--accent-color)] bg-[var(--accent-soft)] text-[var(--accent-color)]'
+                    : 'border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] text-[var(--text-secondary)] hover:border-[var(--accent-color)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {goal.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      {/* Sliders */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        {/* Alpha */}
-        <div className="flex flex-col gap-1.5 sm:col-span-2">
-          <div className="flex items-center justify-between text-xs">
-            <label
-              htmlFor={`${baseId}-alpha`}
-              className="font-medium text-[var(--text-secondary)]"
-            >
-              Amplification Factor (&alpha;)
-            </label>
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.alpha}
+      {/* Essential Control 1: Strength (Alpha) */}
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between text-xs">
+          <label
+            htmlFor={`${baseId}-alpha`}
+            className="font-medium text-[var(--text-secondary)]"
+          >
+            Strength (&alpha;)
+          </label>
+          <span className="font-mono font-semibold text-[var(--text-primary)]">
+            {params.alpha} &middot;{' '}
+            <span className="font-sans font-medium text-[var(--accent-color)]">
+              {getStrengthBadge(params.alpha)}
             </span>
-          </div>
-          <input
-            id={`${baseId}-alpha`}
-            type="range"
-            min={0}
-            max={150}
-            step={1}
-            value={params.alpha}
-            onChange={(e) => onChange({ ...params, alpha: Number(e.target.value) })}
-            className="w-full"
-          />
+          </span>
         </div>
+        <input
+          id={`${baseId}-alpha`}
+          type="range"
+          min={0}
+          max={150}
+          step={1}
+          value={params.alpha}
+          onChange={(e) => onChange({ ...params, alpha: Number(e.target.value) })}
+          className="w-full"
+        />
+      </div>
 
-        {/* Low Cutoff */}
+      {/* Essential Control 2: Auto-clamping Frequency Band */}
+      <div className="grid grid-cols-2 gap-3">
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-xs">
             <label
               htmlFor={`${baseId}-flow`}
               className="font-medium text-[var(--text-secondary)]"
             >
-              Low Cutoff (f<sub>low</sub>)
+              Low Hz
             </label>
             <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.f_low.toFixed(2)} Hz
+              {params.f_low.toFixed(2)}
             </span>
           </div>
           <input
@@ -304,22 +325,21 @@ export function ControlPanel({
             max={maxFreqSlider}
             step={0.05}
             value={params.f_low}
-            onChange={(e) => onChange({ ...params, f_low: Number(e.target.value) })}
+            onChange={(e) => handleLowFreqChange(Number(e.target.value))}
             className="w-full"
           />
         </div>
 
-        {/* High Cutoff */}
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-xs">
             <label
               htmlFor={`${baseId}-fhigh`}
               className="font-medium text-[var(--text-secondary)]"
             >
-              High Cutoff (f<sub>high</sub>)
+              High Hz
             </label>
             <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.f_high.toFixed(2)} Hz
+              {params.f_high.toFixed(2)}
             </span>
           </div>
           <input
@@ -329,244 +349,103 @@ export function ControlPanel({
             max={maxFreqSlider}
             step={0.05}
             value={params.f_high}
-            onChange={(e) => onChange({ ...params, f_high: Number(e.target.value) })}
+            onChange={(e) => handleHighFreqChange(Number(e.target.value))}
             className="w-full"
           />
         </div>
+      </div>
 
-        {/* Pyramid Levels */}
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label
-              htmlFor={`${baseId}-levels`}
-              className="font-medium text-[var(--text-secondary)]"
-            >
-              Pyramid Levels
-            </label>
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.pyramid_levels}
-            </span>
-          </div>
-          <input
-            id={`${baseId}-levels`}
-            type="range"
-            min={2}
-            max={6}
-            step={1}
-            value={params.pyramid_levels}
-            onChange={(e) =>
-              onChange({ ...params, pyramid_levels: Number(e.target.value) })
-            }
-            className="w-full"
-          />
+      {/* Essential Control 3: Stabilization Segmented Control */}
+      <div className="flex flex-col gap-2">
+        <span className="text-xs font-medium text-[var(--text-secondary)]">Stabilization</span>
+        <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-surface-muted)] p-1">
+          <button
+            type="button"
+            onClick={() => handleStabilizationSelect('global')}
+            aria-pressed={stabChoice === 'global'}
+            className={`min-h-[38px] cursor-pointer rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
+              stabChoice === 'global'
+                ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Camera Shake
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleStabilizationSelect('object_track')}
+            aria-pressed={stabChoice === 'object_track'}
+            className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
+              stabChoice === 'object_track'
+                ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Hand className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            Moving Object
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleStabilizationSelect('off')}
+            aria-pressed={stabChoice === 'off'}
+            className={`min-h-[38px] cursor-pointer rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
+              stabChoice === 'off'
+                ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Off
+          </button>
         </div>
 
-        {/* Chrominance Attenuation */}
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label
-              htmlFor={`${baseId}-chrom`}
-              className="font-medium text-[var(--text-secondary)]"
-            >
-              Chrominance Attenuation
-            </label>
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.chrom_attenuation.toFixed(2)}
-            </span>
-          </div>
-          <input
-            id={`${baseId}-chrom`}
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={params.chrom_attenuation}
-            onChange={(e) =>
-              onChange({ ...params, chrom_attenuation: Number(e.target.value) })
-            }
-            className="w-full"
-          />
-        </div>
+        {needsRoiForObject && (
+          <p className="rounded-lg border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2 text-xs font-medium text-[var(--warning-text)]">
+            Draw a box over the moving object (e.g., arm) on the Target Region frame first.
+          </p>
+        )}
 
-        {/* Spatial Cutoff (motion mode only) */}
-        {params.mode === 'motion' && (
-          <div className="flex flex-col gap-1.5 sm:col-span-2">
-            <div className="flex items-center justify-between text-xs">
-              <label
-                htmlFor={`${baseId}-lambdac`}
-                className="font-medium text-[var(--text-secondary)]"
-              >
-                Spatial Cutoff (&lambda;<sub>c</sub>)
-              </label>
-              <span className="font-mono font-semibold text-[var(--text-primary)]">
-                {params.lambda_c}
-              </span>
-            </div>
+        {params.stabilize && (
+          <label
+            htmlFor={`${baseId}-output-stab`}
+            className="checkbox-label flex items-center gap-2.5 pt-0.5 text-xs text-[var(--text-secondary)]"
+          >
             <input
-              id={`${baseId}-lambdac`}
-              type="range"
-              min={4}
-              max={100}
-              step={1}
-              value={params.lambda_c}
+              id={`${baseId}-output-stab`}
+              type="checkbox"
+              className="visually-hidden h-4 w-4"
+              checked={params.output_stabilized}
               onChange={(e) =>
-                onChange({ ...params, lambda_c: Number(e.target.value) })
+                onChange({ ...params, output_stabilized: e.target.checked })
               }
-              className="w-full"
             />
-          </div>
+            <span>
+              Keep Stabilized View{' '}
+              <span className="text-[var(--text-muted)]">
+                (uncheck to preserve original movement)
+              </span>
+            </span>
+          </label>
         )}
       </div>
 
-      {invalidBand && (
-        <p
-          role="alert"
-          className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3 py-2 text-xs font-medium text-[var(--danger-text)]"
-        >
-          Low cutoff frequency ({params.f_low.toFixed(2)} Hz) must be strictly less than high
-          cutoff frequency ({params.f_high.toFixed(2)} Hz).
-        </p>
-      )}
-
-      {/* Selectors */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="flex flex-col gap-1.5">
-          <label
-            htmlFor={`${baseId}-filter`}
-            className="text-xs font-medium text-[var(--text-secondary)]"
-          >
-            Temporal Filter
-          </label>
-          <select
-            id={`${baseId}-filter`}
-            value={params.filter_type}
-            onChange={(e) =>
-              onChange({
-                ...params,
-                filter_type: e.target.value as 'butterworth' | 'ideal',
-              })
-            }
-            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
-          >
-            <option value="butterworth">Butterworth IIR</option>
-            <option value="ideal">Ideal FFT</option>
-          </select>
-        </div>
-
-        <div className="flex flex-col gap-1.5">
-          <label
-            htmlFor={`${baseId}-tracking`}
-            className="text-xs font-medium text-[var(--text-secondary)]"
-          >
-            Tracking Mode
-          </label>
-          <select
-            id={`${baseId}-tracking`}
-            value={params.tracking_mode}
-            onChange={(e) =>
-              onChange({
-                ...params,
-                tracking_mode: e.target.value as 'global' | 'roi_crop',
-              })
-            }
-            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
-          >
-            <option value="global">Global Stabilization</option>
-            <option value="roi_crop" disabled={params.roi === null}>
-              ROI Crop &amp; Lock {params.roi === null ? '(Draw ROI first)' : ''}
-            </option>
-          </select>
-          {params.roi === null && (
-            <span className="text-[11px] text-[var(--text-muted)]">
-              Draw an ROI on the frame to enable ROI Crop &amp; Lock.
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Checkboxes */}
-      <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 p-3.5">
-        <label htmlFor={`${baseId}-stabilize`} className="checkbox-label flex items-center gap-2.5 text-sm text-[var(--text-primary)]">
-          <input
-            id={`${baseId}-stabilize`}
-            type="checkbox"
-            className="visually-hidden h-4 w-4"
-            checked={params.stabilize}
-            onChange={(e) =>
-              onChange({ ...params, stabilize: e.target.checked })
-            }
-          />
-          <span>Enable Stabilization</span>
-        </label>
-
-        <label
-          htmlFor={`${baseId}-output-stab`}
-          className={`checkbox-label flex items-center gap-2.5 text-sm ${
-            params.stabilize
-              ? 'text-[var(--text-primary)]'
-              : 'text-[var(--text-muted)] opacity-60'
-          }`}
-        >
-          <input
-            id={`${baseId}-output-stab`}
-            type="checkbox"
-            className="visually-hidden h-4 w-4"
-            disabled={!params.stabilize}
-            checked={params.output_stabilized}
-            onChange={(e) =>
-              onChange({ ...params, output_stabilized: e.target.checked })
-            }
-          />
-          <span>
-            Keep Output Stabilized{' '}
-            <span className="text-xs text-[var(--text-muted)]">
-              (uncheck to restore original camera motion)
-            </span>
-          </span>
-        </label>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label
-            htmlFor={`${baseId}-fullres`}
-            className="checkbox-label flex items-center gap-2.5 text-sm text-[var(--text-primary)]"
-          >
-            <input
-              id={`${baseId}-fullres`}
-              type="checkbox"
-              className="visually-hidden h-4 w-4"
-              checked={params.full_resolution}
-              onChange={(e) =>
-                onChange({ ...params, full_resolution: e.target.checked })
-              }
-            />
-            <span>Full Resolution</span>
-          </label>
-
-          {video.width > 640 && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--warning-border)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning-text)]">
-              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-              High RAM usage ({video.width}&times;{video.height})
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Run button */}
+      {/* Primary CTA Button */}
       <button
         type="button"
         onClick={onRun}
-        disabled={isProcessing || invalidBand}
-        className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent-color)] px-4 py-3 text-sm font-semibold text-[var(--accent-text)] shadow-xs transition hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+        disabled={isProcessing || needsRoiForObject}
+        className="inline-flex min-h-[46px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[var(--accent-color)] px-4 py-3 text-sm font-semibold text-[var(--accent-text)] shadow-xs transition hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
         {isProcessing ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            Processing Magnification...
+            Processing...
           </>
         ) : (
           <>
             <Play className="h-4 w-4 fill-current" aria-hidden="true" />
-            Run Eulerian Magnification
+            Magnify Video
           </>
         )}
       </button>
@@ -578,10 +457,8 @@ export function ControlPanel({
           className={`flex flex-col gap-2 rounded-xl border p-3.5 ${statusToneClass}`}
         >
           <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-            <span className="inline-flex items-center gap-1.5 uppercase tracking-wider">
-              <span className="rounded bg-black/10 px-1.5 py-0.5 dark:bg-white/10">
-                {job.status}
-              </span>
+            <span className="rounded bg-black/10 px-1.5 py-0.5 uppercase tracking-wider dark:bg-white/10">
+              {job.status}
             </span>
             <span className="font-mono">{Math.round(job.progress)}%</span>
           </div>
@@ -598,6 +475,228 @@ export function ControlPanel({
           <p className="text-xs">{job.message}</p>
         </div>
       )}
+
+      {/* Collapsible Advanced Settings */}
+      <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50">
+        <summary className="flex min-h-[42px] cursor-pointer list-none items-center justify-between px-3.5 py-2 text-xs font-semibold text-[var(--text-secondary)] select-none hover:text-[var(--text-primary)]">
+          <span>Advanced Settings</span>
+          <ChevronDown
+            className="h-4 w-4 transition-transform group-open:rotate-180"
+            aria-hidden="true"
+          />
+        </summary>
+
+        <div className="flex flex-col gap-4 border-t border-[var(--border-subtle)] px-3.5 py-3.5">
+          {/* Signal Mode Override */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-[var(--text-secondary)]">
+              Magnification Type
+            </span>
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-surface)] p-1">
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('motion')}
+                aria-pressed={params.mode === 'motion'}
+                className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                  params.mode === 'motion'
+                    ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                <Waves className="h-3.5 w-3.5" aria-hidden="true" />
+                Motion
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeSwitch('color')}
+                aria-pressed={params.mode === 'color'}
+                className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                  params.mode === 'color'
+                    ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                Color
+              </button>
+            </div>
+          </div>
+
+          {/* Non-rigid flex refinement + ROI crop */}
+          {params.stabilize && params.tracking_mode === 'object_track' && (
+            <label
+              htmlFor={`${baseId}-nonrigid`}
+              className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+            >
+              <input
+                id={`${baseId}-nonrigid`}
+                type="checkbox"
+                className="visually-hidden h-4 w-4"
+                checked={params.non_rigid_refinement}
+                onChange={(e) =>
+                  onChange({ ...params, non_rigid_refinement: e.target.checked })
+                }
+              />
+              <span>Compensate Limb Flex (Non-Rigid Mesh)</span>
+            </label>
+          )}
+
+          {params.roi !== null && (
+            <label
+              htmlFor={`${baseId}-roicrop`}
+              className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+            >
+              <input
+                id={`${baseId}-roicrop`}
+                type="checkbox"
+                className="visually-hidden h-4 w-4"
+                checked={params.tracking_mode === 'roi_crop'}
+                onChange={(e) =>
+                  onChange({
+                    ...params,
+                    stabilize: true,
+                    tracking_mode: e.target.checked ? 'roi_crop' : 'object_track',
+                  })
+                }
+              />
+              <span>Static ROI Crop Only (no rotation/scale tracking)</span>
+            </label>
+          )}
+
+          {/* Filter & Levels */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor={`${baseId}-filter`}
+                className="text-xs font-medium text-[var(--text-secondary)]"
+              >
+                Temporal Filter
+              </label>
+              <select
+                id={`${baseId}-filter`}
+                value={params.filter_type}
+                onChange={(e) =>
+                  onChange({
+                    ...params,
+                    filter_type: e.target.value as 'butterworth' | 'ideal',
+                  })
+                }
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
+              >
+                <option value="butterworth">Butterworth IIR</option>
+                <option value="ideal">Ideal FFT</option>
+              </select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label
+                  htmlFor={`${baseId}-levels`}
+                  className="font-medium text-[var(--text-secondary)]"
+                >
+                  Pyramid Levels
+                </label>
+                <span className="font-mono font-semibold text-[var(--text-primary)]">
+                  {params.pyramid_levels}
+                </span>
+              </div>
+              <input
+                id={`${baseId}-levels`}
+                type="range"
+                min={2}
+                max={6}
+                step={1}
+                value={params.pyramid_levels}
+                onChange={(e) =>
+                  onChange({ ...params, pyramid_levels: Number(e.target.value) })
+                }
+                className="w-full"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <label
+                  htmlFor={`${baseId}-chrom`}
+                  className="font-medium text-[var(--text-secondary)]"
+                >
+                  Color Attenuation
+                </label>
+                <span className="font-mono font-semibold text-[var(--text-primary)]">
+                  {params.chrom_attenuation.toFixed(2)}
+                </span>
+              </div>
+              <input
+                id={`${baseId}-chrom`}
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={params.chrom_attenuation}
+                onChange={(e) =>
+                  onChange({ ...params, chrom_attenuation: Number(e.target.value) })
+                }
+                className="w-full"
+              />
+            </div>
+
+            {params.mode === 'motion' && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label
+                    htmlFor={`${baseId}-lambdac`}
+                    className="font-medium text-[var(--text-secondary)]"
+                  >
+                    Spatial Cutoff (&lambda;<sub>c</sub>)
+                  </label>
+                  <span className="font-mono font-semibold text-[var(--text-primary)]">
+                    {params.lambda_c}
+                  </span>
+                </div>
+                <input
+                  id={`${baseId}-lambdac`}
+                  type="range"
+                  min={4}
+                  max={100}
+                  step={1}
+                  value={params.lambda_c}
+                  onChange={(e) =>
+                    onChange({ ...params, lambda_c: Number(e.target.value) })
+                  }
+                  className="w-full"
+                />
+              </div>
+            )}
+          </div>
+
+          {engineMode === 'server' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label
+                htmlFor={`${baseId}-fullres`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-fullres`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.full_resolution}
+                  onChange={(e) =>
+                    onChange({ ...params, full_resolution: e.target.checked })
+                  }
+                />
+                <span>Full Resolution (Python Server)</span>
+              </label>
+
+              {video.width > 640 && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[var(--warning-border)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning-text)]">
+                  <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  High RAM ({video.width}&times;{video.height})
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      </details>
     </section>
   );
 }

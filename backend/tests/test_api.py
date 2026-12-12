@@ -102,3 +102,55 @@ def test_upload_endpoint_and_nyquist_validation(tmp_path: Path):
         json={"f_low": 1.0, "f_high": 16.0},
     )
     assert bad_resp.status_code == 422
+
+
+def test_moving_arm_synthetic_demo_and_object_track_api(tmp_path: Path):
+    demo_resp = client.post("/api/demo/synthetic", json={"signal_type": "moving_arm"})
+    assert demo_resp.status_code == 200
+    video = demo_resp.json()
+    assert video["width"] == 320
+    assert video["height"] == 240
+    assert video["frame_count"] == 150
+    assert video["default_roi"] == [106, 95, 108, 50]
+
+    proc_resp = client.post(
+        f"/api/process/{video['video_id']}",
+        json={
+            "mode": "color",
+            "alpha": 25.0,
+            "f_low": 1.0,
+            "f_high": 2.0,
+            "pyramid_levels": 4,
+            "lambda_c": 16.0,
+            "chrom_attenuation": 1.0,
+            "filter_type": "ideal",
+            "stabilize": True,
+            "tracking_mode": "object_track",
+            "non_rigid_refinement": True,
+            "output_stabilized": True,
+            "roi": video["default_roi"],
+            "full_resolution": False,
+        },
+    )
+    assert proc_resp.status_code == 200
+    job_id = proc_resp.json()["job_id"]
+
+    job = _poll_until_done(job_id)
+    assert job["status"] == "completed", f"Job failed: {job.get('error')}"
+    metrics = job["metrics"]
+    assert metrics["stabilization_scope"] == "roi"
+    assert metrics["stabilization_reduction_pct"] > 85.0
+    assert metrics["tracked_boxes"] is not None
+    assert len(metrics["tracked_boxes"]) == 150
+    assert len(metrics["tracked_boxes"][0]) == 5
+
+    res_resp = client.get(job["result_url"])
+    assert res_resp.status_code == 200
+    out_file = tmp_path / "moving_arm_result.mp4"
+    out_file.write_bytes(res_resp.content)
+    cap = cv2.VideoCapture(str(out_file))
+    try:
+        assert cap.isOpened()
+        assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 150
+    finally:
+        cap.release()

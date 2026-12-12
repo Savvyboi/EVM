@@ -30,6 +30,7 @@ const DEFAULT_PARAMS: EVMParams = {
   filter_type: 'butterworth',
   stabilize: true,
   tracking_mode: 'global',
+  non_rigid_refinement: true,
   output_stabilized: true,
   roi: null,
   full_resolution: false,
@@ -37,7 +38,7 @@ const DEFAULT_PARAMS: EVMParams = {
 
 function clampBandToFps(fLow: number, fHigh: number, fps: number): { f_low: number; f_high: number } {
   const nyquist = Math.max(0.5, fps / 2);
-  const maxSafe = Math.max(0.2, Number((nyquist - 0.05).toFixed(2)));
+  const maxSafe = Math.max(0.25, Number((nyquist - 0.05).toFixed(2)));
   const clampedHigh = Math.max(0.15, Math.min(fHigh, maxSafe));
   const clampedLow = Math.max(0.05, Math.min(fLow, Number((clampedHigh - 0.05).toFixed(2))));
   return {
@@ -59,6 +60,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const cancelWorkerRef = useRef<(() => void) | null>(null);
+  const comparisonRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -77,6 +79,17 @@ export default function App() {
     job !== null &&
     job.status !== 'completed' &&
     job.status !== 'failed';
+
+  const hasCompletedResult =
+    video !== null &&
+    job?.status === 'completed' &&
+    Boolean(job.result_url || (job.magnified_frames && job.magnified_frames.length > 0));
+
+  useEffect(() => {
+    if (hasCompletedResult) {
+      comparisonRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [hasCompletedResult]);
 
   // Poll job status in server mode until completed or failed
   useEffect(() => {
@@ -160,13 +173,15 @@ export default function App() {
     }
   };
 
-  const handleLoadDemo = async (signalType: 'motion' | 'color') => {
+  const handleLoadDemo = async (signalType: 'motion' | 'color' | 'moving_arm') => {
     setError(null);
     setIsLoadingVideo(true);
     setLoadingLabel(
-      signalType === 'motion'
-        ? 'Generating shaky motion benchmark...'
-        : 'Generating shaky pulse benchmark...',
+      signalType === 'moving_arm'
+        ? 'Generating moving arm benchmark...'
+        : signalType === 'motion'
+          ? 'Generating shaky motion benchmark...'
+          : 'Generating shaky pulse benchmark...',
     );
     try {
       const demoVideo =
@@ -177,7 +192,23 @@ export default function App() {
       setVideo(demoVideo);
       setJob(null);
       setActiveJobId(null);
-      if (signalType === 'motion') {
+
+      if (signalType === 'moving_arm') {
+        const band = clampBandToFps(1.0, 2.0, demoVideo.fps);
+        setParams({
+          ...DEFAULT_PARAMS,
+          mode: 'color',
+          alpha: 45,
+          ...band,
+          filter_type: 'ideal',
+          chrom_attenuation: 1.0,
+          stabilize: true,
+          tracking_mode: 'object_track',
+          non_rigid_refinement: true,
+          output_stabilized: true,
+          roi: demoVideo.default_roi ?? null,
+        });
+      } else if (signalType === 'motion') {
         const band = clampBandToFps(1.5, 2.5, demoVideo.fps);
         setParams({
           ...DEFAULT_PARAMS,
@@ -224,7 +255,8 @@ export default function App() {
     setParams((prev) => ({
       ...prev,
       roi,
-      tracking_mode: roi === null && prev.tracking_mode === 'roi_crop' ? 'global' : prev.tracking_mode,
+      stabilize: roi !== null ? true : prev.stabilize,
+      tracking_mode: roi !== null ? 'object_track' : 'global',
     }));
   };
 
@@ -285,11 +317,6 @@ export default function App() {
     }
   };
 
-  const hasCompletedResult =
-    video !== null &&
-    job?.status === 'completed' &&
-    Boolean(job.result_url || (job.magnified_frames && job.magnified_frames.length > 0));
-
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Top Header */}
@@ -304,7 +331,7 @@ export default function App() {
                 Stabilized EVM
               </h1>
               <p className="text-xs text-[var(--text-muted)]">
-                Tracked Eulerian Video Magnification for Handheld Footage
+                Motion &amp; Pulse Magnification with Object Tracking
               </p>
             </div>
           </div>
@@ -330,7 +357,7 @@ export default function App() {
             ) : (
               <>
                 <Cpu className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
-                <span>On-Device Browser Engine</span>
+                <span>On-Device Engine</span>
               </>
             )}
           </button>
@@ -380,6 +407,7 @@ export default function App() {
             <div className="lg:col-span-5">
               <ControlPanel
                 video={video}
+                engineMode={engineMode}
                 params={params}
                 onChange={setParams}
                 onRun={handleRunProcessing}
@@ -391,15 +419,17 @@ export default function App() {
         )}
 
         {hasCompletedResult && job && (
-          <ComparisonPlayer
-            video={video}
-            resultUrl={job.result_url}
-            magnifiedFrames={job.magnified_frames}
-            frameWidth={job.frame_width}
-            frameHeight={job.frame_height}
-            frameFps={job.frame_fps}
-            metrics={job.metrics}
-          />
+          <div ref={comparisonRef}>
+            <ComparisonPlayer
+              video={video}
+              resultUrl={job.result_url}
+              magnifiedFrames={job.magnified_frames}
+              frameWidth={job.frame_width}
+              frameHeight={job.frame_height}
+              frameFps={job.frame_fps}
+              metrics={job.metrics}
+            />
+          </div>
         )}
       </main>
     </div>

@@ -13,6 +13,7 @@ export interface UploadResponse {
   duration_seconds: number;
   thumbnail_data_url: string;
   original_url: string;
+  default_roi?: [number, number, number, number] | null;
   // Populated in on-device browser engine mode
   browser_frames?: Uint8ClampedArray[];
   browser_width?: number;
@@ -30,7 +31,8 @@ export interface EVMParams {
   chrom_attenuation: number;
   filter_type: 'butterworth' | 'ideal';
   stabilize: boolean;
-  tracking_mode: 'global' | 'roi_crop';
+  tracking_mode: 'global' | 'object_track' | 'roi_crop';
+  non_rigid_refinement: boolean;
   output_stabilized: boolean;
   roi: [number, number, number, number] | null;
   full_resolution: boolean;
@@ -48,6 +50,8 @@ export interface JobMetrics {
   stabilization_mse_before: number | null;
   stabilization_mse_after: number | null;
   stabilization_reduction_pct: number | null;
+  stabilization_scope?: 'frame' | 'roi' | null;
+  tracked_boxes?: number[][] | null;
 }
 
 export interface JobStatusResponse {
@@ -150,7 +154,7 @@ export async function uploadVideo(file: File): Promise<UploadResponse> {
 }
 
 export async function createSyntheticDemo(
-  signalType: 'color' | 'motion',
+  signalType: 'color' | 'motion' | 'moving_arm',
 ): Promise<UploadResponse> {
   return requestJson<UploadResponse>('/api/demo/synthetic', {
     method: 'POST',
@@ -209,7 +213,7 @@ export async function loadVideoInBrowser(
 }
 
 export function createSyntheticDemoInBrowser(
-  signalType: 'color' | 'motion',
+  signalType: 'color' | 'motion' | 'moving_arm',
 ): Promise<UploadResponse> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('../engine/evm.worker.ts', import.meta.url), {
@@ -224,7 +228,7 @@ export function createSyntheticDemoInBrowser(
         const thumbnailDataUrl = frameRgbaToDataUrl(framesRgba[0], msg.width, msg.height);
         resolve({
           video_id: `synthetic_${signalType}_${Date.now().toString(36)}`,
-          filename: `synthetic_${signalType}_shaky.mp4`,
+          filename: `synthetic_${signalType}.mp4`,
           fps: msg.fps,
           width: msg.width,
           height: msg.height,
@@ -232,6 +236,7 @@ export function createSyntheticDemoInBrowser(
           duration_seconds: msg.durationSeconds,
           thumbnail_data_url: thumbnailDataUrl,
           original_url: '',
+          default_roi: msg.defaultRoi ?? null,
           browser_frames: framesRgba,
           browser_width: msg.width,
           browser_height: msg.height,
@@ -322,7 +327,6 @@ export function runEvmInBrowserWorker(
       reject(new Error(err.message || 'Web Worker execution failed'));
     };
 
-    // Clone buffers before transferring so video.browser_frames stays available for playback/re-runs
     const framesBuffers = video.browser_frames.map((frame) => {
       const clone = new Uint8ClampedArray(frame);
       return clone.buffer as ArrayBuffer;

@@ -1,5 +1,9 @@
 /**
- * Deterministic synthetic shaky video generator for on-device browser demos and unit tests.
+ * Deterministic synthetic test video generator for on-device browser demos and unit tests.
+ * Supports:
+ * - 'color': shaky scene with 1.5 Hz subtle color pulse
+ * - 'motion': shaky scene with 2.0 Hz subtle sub-pixel radial motion
+ * - 'moving_arm': static textured room + independently translating/rotating/scaling arm with 1.5 Hz pulse & 2.0 Hz tremor
  */
 
 export interface SyntheticOptions {
@@ -7,7 +11,7 @@ export interface SyntheticOptions {
   fps?: number;
   width?: number;
   height?: number;
-  signalType?: 'color' | 'motion';
+  signalType?: 'color' | 'motion' | 'moving_arm';
   shakeAmp?: number;
   seed?: number;
 }
@@ -22,6 +26,7 @@ export interface SyntheticResult {
   signalFreqHz: number;
   shakeX: number[];
   shakeY: number[];
+  defaultRoi?: [number, number, number, number];
 }
 
 function createMulberry32(seed: number): () => number {
@@ -52,14 +57,14 @@ function buildTexturedCanvas(
     rawNoise[i] = boxMuller(rng) * 24.0;
   }
 
-  // Smooth noise slightly (separable [1, 2, 1]/4)
   const blurTmp = new Float32Array(canvasW * canvasH);
   for (let y = 0; y < canvasH; y++) {
     const row = y * canvasW;
     for (let x = 0; x < canvasW; x++) {
       const xm = Math.max(0, x - 1);
       const xp = Math.min(canvasW - 1, x + 1);
-      blurTmp[row + x] = 0.25 * rawNoise[row + xm] + 0.5 * rawNoise[row + x] + 0.25 * rawNoise[row + xp];
+      blurTmp[row + x] =
+        0.25 * rawNoise[row + xm] + 0.5 * rawNoise[row + x] + 0.25 * rawNoise[row + xp];
     }
   }
   const smoothNoise = new Float32Array(canvasW * canvasH);
@@ -68,7 +73,8 @@ function buildTexturedCanvas(
     const y0 = y * canvasW;
     const yp = Math.min(canvasH - 1, y + 1) * canvasW;
     for (let x = 0; x < canvasW; x++) {
-      smoothNoise[y0 + x] = 0.25 * blurTmp[ym + x] + 0.5 * blurTmp[y0 + x] + 0.25 * blurTmp[yp + x];
+      smoothNoise[y0 + x] =
+        0.25 * blurTmp[ym + x] + 0.5 * blurTmp[y0 + x] + 0.25 * blurTmp[yp + x];
     }
   }
 
@@ -80,13 +86,12 @@ function buildTexturedCanvas(
       const wave2 = 16.0 * Math.sin((x + y) * 0.09);
       const base = 95.0 + wave1 + wave2 + smoothNoise[idx];
       const o = idx * 3;
-      canvas[o] = Math.min(235, Math.max(20, base + 14.0));     // R
-      canvas[o + 1] = Math.min(235, Math.max(20, base + 4.0));  // G
-      canvas[o + 2] = Math.min(235, Math.max(20, base - 12.0)); // B
+      canvas[o] = Math.min(235, Math.max(20, base + 14.0));
+      canvas[o + 1] = Math.min(235, Math.max(20, base + 4.0));
+      canvas[o + 2] = Math.min(235, Math.max(20, base - 12.0));
     }
   }
 
-  // Spaced grid markers for crisp Shi-Tomasi / gradient corners
   for (let gy = 18; gy < canvasH - 10; gy += 28) {
     for (let gx = 18; gx < canvasW - 10; gx += 28) {
       for (let dy = -2; dy <= 2; dy++) {
@@ -110,7 +115,6 @@ function buildTexturedCanvas(
     }
   }
 
-  // Optical anti-aliasing 3x3 blur ([1, 2, 1]/4 separable)
   const pass1 = new Float32Array(canvas.length);
   for (let y = 0; y < canvasH; y++) {
     const row = y * canvasW;
@@ -142,6 +146,152 @@ function buildTexturedCanvas(
   return pass2;
 }
 
+function generateMovingArmFrames(
+  nFrames: number,
+  fps: number,
+  width: number,
+  height: number,
+  seed: number,
+): SyntheticResult {
+  const margin = 16;
+  const bgW = width + 2 * margin;
+  const bgH = height + 2 * margin;
+  const bgCanvas = buildTexturedCanvas(bgW, bgH, seed);
+
+  // Darken background slightly so skin-tone arm stands out cleanly
+  for (let i = 0; i < bgCanvas.length; i++) {
+    bgCanvas[i] *= 0.72;
+  }
+
+  const cx0 = width * 0.5;
+  const cy0 = height * 0.5;
+  const halfLen = Math.round(width * 0.15); // ~48 px half-length -> 96 px arm
+  const radius0 = Math.round(height * 0.08); // ~19 px half-thickness -> 38 px thick
+
+  const roiPad = 8;
+  const roiX = Math.max(0, Math.round(cx0 - halfLen - radius0 - roiPad));
+  const roiY = Math.max(0, Math.round(cy0 - radius0 - roiPad));
+  const roiW = Math.min(width - roiX, (halfLen + radius0 + roiPad) * 2);
+  const roiH = Math.min(height - roiY, (radius0 + roiPad) * 2);
+
+  const shakeX: number[] = new Array(nFrames);
+  const shakeY: number[] = new Array(nFrames);
+  const framesRgba: Uint8ClampedArray[] = new Array(nFrames);
+
+  for (let t = 0; t < nFrames; t++) {
+    const timeS = t / fps;
+
+    // Mild background handheld jitter (+-2.5 px)
+    const bgDx = 2.5 * Math.sin(2 * Math.PI * 0.31 * timeS);
+    const bgDy = 2.0 * Math.sin(2 * Math.PI * 0.27 * timeS);
+    shakeX[t] = bgDx;
+    shakeY[t] = bgDy;
+
+    // Large independent arm motion: +-28 px X, +-14 px Y, +-14 deg rotation, +-5% scale
+    const armTx = 28.0 * Math.sin(2 * Math.PI * 0.25 * timeS);
+    const armTy = 14.0 * Math.sin(2 * Math.PI * 0.35 * timeS);
+    const armAngle = 0.24 * Math.sin(2 * Math.PI * 0.22 * timeS);
+    const armScale = 1.0 + 0.05 * Math.sin(2 * Math.PI * 0.18 * timeS);
+
+    // Embedded physiological signals on the moving arm:
+    // 1.5 Hz skin-color pulse (+-3.2 intensity) + 2.0 Hz micro-tremor (+-0.4 px)
+    const pulseDelta = 3.2 * Math.sin(2 * Math.PI * 1.5 * timeS);
+    const tremorDelta = 0.4 * Math.sin(2 * Math.PI * 2.0 * timeS);
+
+    const armCx = cx0 + armTx;
+    const armCy = cy0 + armTy;
+    const cosA = Math.cos(armAngle);
+    const sinA = Math.sin(armAngle);
+    const invScale = 1 / armScale;
+
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const sy = Math.min(bgH - 1.001, Math.max(0, y + margin + bgDy));
+      const y0 = Math.floor(sy);
+      const y1 = Math.min(bgH - 1, y0 + 1);
+      const fy = sy - y0;
+      const fy1 = 1 - fy;
+
+      for (let x = 0; x < width; x++) {
+        const sx = Math.min(bgW - 1.001, Math.max(0, x + margin + bgDx));
+        const x0 = Math.floor(sx);
+        const x1 = Math.min(bgW - 1, x0 + 1);
+        const fx = sx - x0;
+        const fx1 = 1 - fx;
+
+        const w00 = fx1 * fy1;
+        const w10 = fx * fy1;
+        const w01 = fx1 * fy;
+        const w11 = fx * fy;
+        const o00 = (y0 * bgW + x0) * 3;
+        const o10 = (y0 * bgW + x1) * 3;
+        const o01 = (y1 * bgW + x0) * 3;
+        const o11 = (y1 * bgW + x1) * 3;
+
+        let r =
+          w00 * bgCanvas[o00] + w10 * bgCanvas[o10] + w01 * bgCanvas[o01] + w11 * bgCanvas[o11];
+        let g =
+          w00 * bgCanvas[o00 + 1] +
+          w10 * bgCanvas[o10 + 1] +
+          w01 * bgCanvas[o01 + 1] +
+          w11 * bgCanvas[o11 + 1];
+        let b =
+          w00 * bgCanvas[o00 + 2] +
+          w10 * bgCanvas[o10 + 2] +
+          w01 * bgCanvas[o01 + 2] +
+          w11 * bgCanvas[o11 + 2];
+
+        // Transform pixel into arm-local coordinates (inverted arm pose)
+        const dx = x - armCx;
+        const dy = y - armCy;
+        const lx = (dx * cosA + dy * sinA) * invScale;
+        const ly = (-dx * sinA + dy * cosA) * invScale;
+
+        // Capsule distance along local X axis [-halfLen, +halfLen]
+        const clampedX = Math.max(-halfLen, Math.min(halfLen, lx));
+        const capDist = Math.hypot(lx - clampedX, ly);
+        const effRad = radius0 + tremorDelta;
+        const alpha = Math.min(1, Math.max(0, effRad - capDist + 0.5));
+
+        if (alpha > 0) {
+          // Natural arm texture: watchband stripe + subtle skin creases/vein texture for strong tracking
+          const band = Math.exp(-Math.pow((lx + 18) / 4.5, 2));
+          const crease =
+            8.0 * Math.sin(lx * 0.28) * Math.cos(ly * 0.34) +
+            6.0 * Math.sin((lx - ly) * 0.45);
+          const armR = (196 + crease + pulseDelta) * (1 - 0.55 * band) + 46 * (0.55 * band);
+          const armG = (154 + crease * 0.7 - pulseDelta * 0.3) * (1 - 0.55 * band) + 54 * (0.55 * band);
+          const armB = (132 + crease * 0.5 - pulseDelta * 0.2) * (1 - 0.55 * band) + 68 * (0.55 * band);
+
+          r = r * (1 - alpha) + armR * alpha;
+          g = g * (1 - alpha) + armG * alpha;
+          b = b * (1 - alpha) + armB * alpha;
+        }
+
+        const dst = (y * width + x) * 4;
+        out[dst] = Math.min(255, Math.max(0, Math.round(r)));
+        out[dst + 1] = Math.min(255, Math.max(0, Math.round(g)));
+        out[dst + 2] = Math.min(255, Math.max(0, Math.round(b)));
+        out[dst + 3] = 255;
+      }
+    }
+    framesRgba[t] = out;
+  }
+
+  return {
+    framesRgba,
+    width,
+    height,
+    fps,
+    frameCount: nFrames,
+    durationSeconds: Number((nFrames / fps).toFixed(3)),
+    signalFreqHz: 1.5,
+    shakeX,
+    shakeY,
+    defaultRoi: [roiX, roiY, roiW, roiH],
+  };
+}
+
 export function generateSyntheticRgbaFrames(options: SyntheticOptions = {}): SyntheticResult {
   const durationSec = options.durationSec ?? 4.0;
   const fps = options.fps ?? 24;
@@ -152,6 +302,11 @@ export function generateSyntheticRgbaFrames(options: SyntheticOptions = {}): Syn
   const seed = options.seed ?? 42;
 
   const nFrames = Math.max(2, Math.round(durationSec * fps));
+
+  if (signalType === 'moving_arm') {
+    return generateMovingArmFrames(nFrames, fps, width, height, seed);
+  }
+
   const margin = Math.max(24, Math.ceil(shakeAmp) + 16);
   const canvasW = width + 2 * margin;
   const canvasH = height + 2 * margin;
@@ -198,7 +353,6 @@ export function generateSyntheticRgbaFrames(options: SyntheticOptions = {}): Syn
   }
 
   const signalFreqHz = signalType === 'color' ? 1.5 : 2.0;
-  // Base RGB matching BGR [110, 118, 150] -> RGB [150, 118, 110]
   const baseR = 150.0;
   const baseG = 118.0;
   const baseB = 110.0;

@@ -4,8 +4,11 @@ import numpy as np
 
 from app.core.stabilizer import (
     compute_motion_mse,
+    compute_object_transforms,
     compute_transforms,
+    refine_non_rigid_roi,
     unwarp_frames,
+    unwarp_non_rigid_delta,
     warp_frames,
 )
 from app.utils.synthetic_video import generate_synthetic_frames
@@ -58,3 +61,53 @@ def test_roi_stabilization_and_inverse_unwarp_roundtrip():
     unw_int = unwarped[:, m:-m, m:-m].astype(np.float32)
     roundtrip_mse = float(np.mean((orig_int - unw_int) ** 2))
     assert roundtrip_mse < 25.0, f"Inverse warp drift too large: MSE={roundtrip_mse:.2f}"
+
+
+def test_moving_arm_object_stabilization_reduces_roi_mse_over_85_percent():
+    frames, meta = generate_synthetic_frames(
+        duration_sec=5.0,
+        fps=30.0,
+        width=320,
+        height=240,
+        signal_type="moving_arm",
+        shake_amp=15.0,
+        seed=42,
+    )
+    roi = tuple(meta["arm_roi_frame0"])
+    mse_before = compute_motion_mse(frames, roi=roi)
+
+    transforms, tracked_boxes = compute_object_transforms(frames, roi=roi)
+    stabilized = warp_frames(frames, transforms)
+    mse_after_rigid = compute_motion_mse(stabilized, roi=roi)
+
+    rx, ry, rw, rh = roi
+    refined_roi, flows = refine_non_rigid_roi(stabilized[:, ry : ry + rh, rx : rx + rw])
+    mse_after_refined = compute_motion_mse(refined_roi, roi=(0, 0, rw, rh))
+
+    assert len(transforms) == len(frames)
+    assert len(tracked_boxes) == len(frames)
+    assert len(flows) == len(frames)
+
+    rigid_reduction = 1.0 - (mse_after_rigid / mse_before)
+    refined_reduction = 1.0 - (mse_after_refined / mse_before)
+    assert rigid_reduction > 0.85, (
+        f"Expected >85% moving-arm ROI MSE reduction, got {rigid_reduction:.3%}"
+    )
+    assert refined_reduction > 0.85, (
+        f"Expected >85% non-rigid refined ROI MSE reduction, got {refined_reduction:.3%}"
+    )
+
+    # Verify tracked_boxes accurately follow arm translation & rotation
+    boxes = np.asarray(tracked_boxes, dtype=np.float64)
+    gt_cx = 160.0 + np.asarray(meta["arm_tx"], dtype=np.float64)
+    gt_cy = 120.0 + np.asarray(meta["arm_ty"], dtype=np.float64)
+    gt_rot = np.asarray(meta["arm_rot_rad"], dtype=np.float64)
+    assert float(np.max(np.abs(boxes[:, 0] - gt_cx))) < 2.5
+    assert float(np.max(np.abs(boxes[:, 1] - gt_cy))) < 2.5
+    assert float(np.max(np.abs(boxes[:, 4] - gt_rot))) < 0.05
+
+    # Verify unwarp_non_rigid_delta shape and zero-at-frame0 behavior
+    dummy_delta = np.ones((len(frames), rh, rw, 3), dtype=np.float32) * 0.1
+    unwarped_delta = unwarp_non_rigid_delta(dummy_delta, flows)
+    assert unwarped_delta.shape == dummy_delta.shape
+    assert np.allclose(unwarped_delta[0], dummy_delta[0])

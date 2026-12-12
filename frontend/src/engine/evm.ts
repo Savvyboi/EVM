@@ -9,11 +9,16 @@
 
 import type { EVMParams, JobMetrics } from '../api/client';
 import {
+  buildForegroundWeights,
   computeMotionMseRgba,
+  computeObjectTransforms,
   computeRigidTransforms,
+  refineNonRigidRoiRgba,
   unwarpFloat3Frames,
+  unwarpNonRigidFloat3Roi,
   warpRgbaFrames,
-  type RigidTransform,
+  type NonRigidMeshGrid,
+  type SimilarityTransform,
 } from './stabilizer';
 
 export type ProgressCallback = (
@@ -847,6 +852,40 @@ function computeMotionDeltaYiq(
   return deltaYiq;
 }
 
+function createEllipticalForegroundFeatherMask(
+  frame0Rgba: Uint8ClampedArray,
+  frameW: number,
+  frameH: number,
+  roi: [number, number, number, number],
+  featherPx = 8,
+): Float32Array {
+  const [, , rw, rh] = roi;
+  const edgeMask = createFeatherMask(rw, rh, featherPx);
+  const fgWeights = buildForegroundWeights(frame0Rgba, frameW, frameH, roi);
+  const combined = new Float32Array(rw * rh);
+  for (let i = 0; i < combined.length; i++) {
+    // Combine rectangular border feather with foreground affinity so sliding background corners don't halo
+    combined[i] = edgeMask[i] * Math.min(1, fgWeights[i] * 1.35);
+  }
+  return combined;
+}
+
+function cropRgbaRoi(
+  framesRgba: Uint8ClampedArray[],
+  width: number,
+  roi: [number, number, number, number],
+): Uint8ClampedArray[] {
+  const [rx, ry, rw, rh] = roi;
+  return framesRgba.map((frame) => {
+    const patch = new Uint8ClampedArray(rw * rh * 4);
+    for (let y = 0; y < rh; y++) {
+      const srcStart = ((ry + y) * width + rx) * 4;
+      patch.set(frame.subarray(srcStart, srcStart + rw * 4), y * rw * 4);
+    }
+    return patch;
+  });
+}
+
 export function runBrowserEvmPipeline(
   framesRgba: Uint8ClampedArray[],
   width: number,
@@ -859,21 +898,64 @@ export function runBrowserEvmPipeline(
   const t0 = performance.now();
   const nFrames = framesRgba.length;
   const scaledRoi = scaleAndClampRoi(params.roi, origSize, [width, height]);
+  const isObjectTrack = params.tracking_mode === 'object_track' && scaledRoi !== null;
+  const isRoiMode = (params.tracking_mode === 'roi_crop' || isObjectTrack) && scaledRoi !== null;
 
   let mseBefore: number | null = null;
   let mseAfter: number | null = null;
   let reductionPct: number | null = null;
-  let transforms: RigidTransform[] | null = null;
+  let transforms: SimilarityTransform[] | null = null;
+  let trackedBoxes: number[][] | null = null;
+  let nonRigidMeshes: NonRigidMeshGrid[] | null = null;
   let stabRgba: Uint8ClampedArray[];
+  let refinedRoiRgba: Uint8ClampedArray[] | null = null;
 
   if (params.stabilize) {
-    onProgress?.('stabilizing', 15, 'Tracking camera shake on-device');
-    mseBefore = computeMotionMseRgba(framesRgba, width, height);
-    transforms = computeRigidTransforms(framesRgba, width, height, scaledRoi, (frac) => {
-      onProgress?.('stabilizing', 15 + 25 * frac, 'Tracking motion across frames');
-    });
+    onProgress?.(
+      'stabilizing',
+      15,
+      isObjectTrack ? 'Locking onto moving target object' : 'Tracking camera shake on-device',
+    );
+    mseBefore = computeMotionMseRgba(
+      framesRgba,
+      width,
+      height,
+      24,
+      isRoiMode ? scaledRoi : null,
+    );
+
+    if (isObjectTrack && scaledRoi) {
+      const objRes = computeObjectTransforms(framesRgba, width, height, scaledRoi, (frac) => {
+        onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking target translation, rotation & scale');
+      });
+      transforms = objRes.transforms;
+      trackedBoxes = objRes.trackedBoxes;
+    } else {
+      transforms = computeRigidTransforms(framesRgba, width, height, scaledRoi, (frac) => {
+        onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking motion across frames');
+      });
+    }
+
     stabRgba = warpRgbaFrames(framesRgba, width, height, transforms);
-    mseAfter = computeMotionMseRgba(stabRgba, width, height);
+
+    if (isObjectTrack && scaledRoi && params.non_rigid_refinement) {
+      onProgress?.('stabilizing', 40, 'Refining coarse limb flex inside target ROI');
+      const [, , rw, rh] = scaledRoi;
+      const croppedStab = cropRgbaRoi(stabRgba, width, scaledRoi);
+      const nrRes = refineNonRigidRoiRgba(croppedStab, rw, rh);
+      refinedRoiRgba = nrRes.refinedFrames;
+      nonRigidMeshes = nrRes.meshes;
+      mseAfter = computeMotionMseRgba(refinedRoiRgba, rw, rh, 4, null);
+    } else {
+      mseAfter = computeMotionMseRgba(
+        stabRgba,
+        width,
+        height,
+        24,
+        isRoiMode ? scaledRoi : null,
+      );
+    }
+
     reductionPct =
       mseBefore > 1e-9
         ? Number(Math.max(0, (1 - mseAfter / mseBefore) * 100).toFixed(2))
@@ -886,24 +968,65 @@ export function runBrowserEvmPipeline(
   const stabYiq = stabRgba.map(rgbaToYiqFloat3);
 
   let deltaYiq: Float32Array[];
-  if (params.tracking_mode === 'roi_crop' && scaledRoi) {
+  let roiDeltaForUnwarp: Float32Array[] | null = null;
+
+  if (isRoiMode && scaledRoi) {
     const [rx, ry, rw, rh] = scaledRoi;
-    const roiYiq = stabYiq.map((frame) => {
-      const patch = new Float32Array(rw * rh * 3);
-      for (let y = 0; y < rh; y++) {
-        const srcStart = ((ry + y) * width + rx) * 3;
-        const dstStart = y * rw * 3;
-        patch.set(frame.subarray(srcStart, srcStart + rw * 3), dstStart);
-      }
-      return patch;
-    });
+    const roiYiq = refinedRoiRgba
+      ? refinedRoiRgba.map(rgbaToYiqFloat3)
+      : stabYiq.map((frame) => {
+          const patch = new Float32Array(rw * rh * 3);
+          for (let y = 0; y < rh; y++) {
+            const srcStart = ((ry + y) * width + rx) * 3;
+            const dstStart = y * rw * 3;
+            patch.set(frame.subarray(srcStart, srcStart + rw * 3), dstStart);
+          }
+          return patch;
+        });
 
     const roiDelta =
       params.mode === 'color'
         ? computeColorDeltaYiq(roiYiq, rw, rh, fps, params)
         : computeMotionDeltaYiq(roiYiq, rw, rh, fps, params);
 
-    const feather = createFeatherMask(rw, rh, 8);
+    const feather = isObjectTrack
+      ? createEllipticalForegroundFeatherMask(framesRgba[0], width, height, scaledRoi, 8)
+      : createFeatherMask(rw, rh, 8);
+
+    if (refinedRoiRgba && params.output_stabilized) {
+      // Blend refined stabilized ROI smoothly into stabYiq so stabilized output shows aligned target
+      for (let t = 0; t < nFrames; t++) {
+        const dstFrame = stabYiq[t];
+        const srcPatch = roiYiq[t];
+        for (let y = 0; y < rh; y++) {
+          for (let x = 0; x < rw; x++) {
+            const w = feather[y * rw + x];
+            const s = (y * rw + x) * 3;
+            const d = ((ry + y) * width + (rx + x)) * 3;
+            dstFrame[d] = dstFrame[d] * (1 - w) + srcPatch[s] * w;
+            dstFrame[d + 1] = dstFrame[d + 1] * (1 - w) + srcPatch[s + 1] * w;
+            dstFrame[d + 2] = dstFrame[d + 2] * (1 - w) + srcPatch[s + 2] * w;
+          }
+        }
+      }
+    }
+
+    if (nonRigidMeshes && !params.output_stabilized) {
+      roiDeltaForUnwarp = roiDelta.map((patch) => {
+        const masked = new Float32Array(patch.length);
+        for (let y = 0; y < rh; y++) {
+          for (let x = 0; x < rw; x++) {
+            const w = feather[y * rw + x];
+            const s = (y * rw + x) * 3;
+            masked[s] = patch[s] * w;
+            masked[s + 1] = patch[s + 1] * w;
+            masked[s + 2] = patch[s + 2] * w;
+          }
+        }
+        return masked;
+      });
+    }
+
     deltaYiq = Array.from({ length: nFrames }, (_, t) => {
       const full = new Float32Array(width * height * 3);
       const patch = roiDelta[t];
@@ -939,8 +1062,25 @@ export function runBrowserEvmPipeline(
       return yiqFloat3ToRgba(sum);
     });
   } else {
-    // Unwarp ONLY the linear RGB delta back onto original sharp frames
-    const deltaRgb = deltaYiq.map(yiqToRgbFloat3);
+    let deltaRgb: Float32Array[];
+    if (roiDeltaForUnwarp && nonRigidMeshes && scaledRoi) {
+      const [rx, ry, rw, rh] = scaledRoi;
+      const roiRgb = roiDeltaForUnwarp.map(yiqToRgbFloat3);
+      const unwarpedRoiRgb = unwarpNonRigidFloat3Roi(roiRgb, rw, rh, nonRigidMeshes);
+      deltaRgb = Array.from({ length: nFrames }, (_, t) => {
+        const full = new Float32Array(width * height * 3);
+        const patch = unwarpedRoiRgb[t];
+        for (let y = 0; y < rh; y++) {
+          const srcStart = y * rw * 3;
+          const dstStart = ((ry + y) * width + rx) * 3;
+          full.set(patch.subarray(srcStart, srcStart + rw * 3), dstStart);
+        }
+        return full;
+      });
+    } else {
+      deltaRgb = deltaYiq.map(yiqToRgbFloat3);
+    }
+
     const unwarpedDelta = unwarpFloat3Frames(deltaRgb, width, height, transforms, 'zero');
     magnifiedFramesRgba = framesRgba.map((orig, t) => {
       const d = unwarpedDelta[t];
@@ -967,6 +1107,8 @@ export function runBrowserEvmPipeline(
       stabilization_mse_before: mseBefore !== null ? Number(mseBefore.toFixed(4)) : null,
       stabilization_mse_after: mseAfter !== null ? Number(mseAfter.toFixed(4)) : null,
       stabilization_reduction_pct: reductionPct,
+      stabilization_scope: params.stabilize ? (isRoiMode ? 'roi' : 'frame') : null,
+      tracked_boxes: trackedBoxes,
     },
   };
 }
