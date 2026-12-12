@@ -6,6 +6,7 @@ import base64
 import mimetypes
 import shutil
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import cv2
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from app.config import (
     DEFAULT_MAX_PREVIEW_WIDTH,
@@ -63,6 +64,97 @@ def _encode_thumbnail_data_url(frame_bgr) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+def _cleanup_old_artifacts(
+    max_age_sec: float = 3600.0,
+    max_items: int = 25,
+) -> None:
+    """Evict stale uploaded videos, job outputs, and registry entries."""
+    now = time.time()
+    paths_to_unlink: list[Path] = []
+
+    with _registry_lock:
+        active_video_ids = {
+            j["video_id"]
+            for j in _jobs_db.values()
+            if j.get("status") not in ("completed", "failed")
+        }
+
+        # Evict expired completed/failed jobs first
+        expired_jobs = [
+            jid
+            for jid, j in _jobs_db.items()
+            if j.get("status") in ("completed", "failed")
+            and (now - float(j.get("created_at", now))) > max_age_sec
+        ]
+        for jid in expired_jobs:
+            job = _jobs_db.pop(jid)
+            if job.get("output_path"):
+                paths_to_unlink.append(Path(job["output_path"]))
+
+        # Enforce max_items on completed/failed jobs (oldest first)
+        finished_jobs = sorted(
+            (
+                (float(j.get("created_at", now)), jid)
+                for jid, j in _jobs_db.items()
+                if j.get("status") in ("completed", "failed")
+            )
+        )
+        while len(_jobs_db) > max_items and finished_jobs:
+            _, oldest_jid = finished_jobs.pop(0)
+            job = _jobs_db.pop(oldest_jid, None)
+            if job and job.get("output_path"):
+                paths_to_unlink.append(Path(job["output_path"]))
+
+        # Evict expired videos not referenced by active jobs
+        expired_videos = [
+            vid
+            for vid, v in _videos_db.items()
+            if vid not in active_video_ids
+            and (now - float(v.get("created_at", now))) > max_age_sec
+        ]
+        for vid in expired_videos:
+            video = _videos_db.pop(vid)
+            paths_to_unlink.append(Path(video["path"]))
+
+        # Enforce max_items on videos (oldest unreferenced first)
+        unreferenced_videos = sorted(
+            (
+                (float(v.get("created_at", now)), vid)
+                for vid, v in _videos_db.items()
+                if vid not in active_video_ids
+            )
+        )
+        while len(_videos_db) > max_items and unreferenced_videos:
+            _, oldest_vid = unreferenced_videos.pop(0)
+            video = _videos_db.pop(oldest_vid, None)
+            if video:
+                paths_to_unlink.append(Path(video["path"]))
+
+        tracked_paths = {Path(v["path"]).resolve() for v in _videos_db.values()} | {
+            Path(j["output_path"]).resolve()
+            for j in _jobs_db.values()
+            if j.get("output_path")
+        }
+
+    for p in paths_to_unlink:
+        p.unlink(missing_ok=True)
+
+    # Also sweep orphaned files in UPLOAD_DIR / OUTPUT_DIR older than max_age_sec
+    for directory in (UPLOAD_DIR, OUTPUT_DIR):
+        if not directory.exists():
+            continue
+        for file_path in directory.iterdir():
+            if not file_path.is_file():
+                continue
+            try:
+                if file_path.resolve() in tracked_paths:
+                    continue
+                if (now - file_path.stat().st_mtime) > max_age_sec:
+                    file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _register_video(
     video_id: str,
     filename: str,
@@ -80,6 +172,7 @@ def _register_video(
         "height": info["height"],
         "frame_count": info["frame_count"],
         "duration_seconds": info["duration_seconds"],
+        "created_at": time.time(),
     }
     with _registry_lock:
         _videos_db[video_id] = record
@@ -134,6 +227,10 @@ def _process_job_worker(job_id: str, video_id: str, params: EVMParams) -> None:
             non_rigid_refinement=params.non_rigid_refinement,
             output_stabilized=params.output_stabilized,
             roi=tuple(params.roi) if params.roi is not None else None,
+            motion_algorithm=params.motion_algorithm,
+            band_split_stabilization=params.band_split_stabilization,
+            compensate_exposure=params.compensate_exposure,
+            reference_frame=params.reference_frame,
         )
 
         def on_progress(stage: str, pct: float, msg: str) -> None:
@@ -190,6 +287,7 @@ async def upload_video(file: UploadFile = File(...)) -> UploadResponse:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing uploaded filename")
 
+    _cleanup_old_artifacts()
     video_id = uuid.uuid4().hex
     suffix = Path(file.filename).suffix.lower() or ".mp4"
     dest_path = UPLOAD_DIR / f"{video_id}{suffix}"
@@ -209,6 +307,7 @@ async def upload_video(file: UploadFile = File(...)) -> UploadResponse:
 
 @app.post("/api/demo/synthetic", response_model=UploadResponse)
 def create_synthetic_demo(body: SyntheticDemoRequest) -> UploadResponse:
+    _cleanup_old_artifacts()
     video_id = uuid.uuid4().hex
     filename = f"synthetic_{body.signal_type}_shaky.mp4"
     dest_path = UPLOAD_DIR / f"{video_id}.mp4"
@@ -246,6 +345,38 @@ def get_original_video(video_id: str) -> FileResponse:
     )
 
 
+@app.get("/api/videos/{video_id}/frame/{frame_idx}")
+def get_video_frame(video_id: str, frame_idx: int) -> Response:
+    with _registry_lock:
+        video = _videos_db.get(video_id)
+    if not video or not Path(video["path"]).exists():
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    frame_count = int(video["frame_count"])
+    if frame_idx < 0 or frame_idx >= frame_count:
+        raise HTTPException(
+            status_code=400,
+            detail=f"frame_idx ({frame_idx}) out of bounds [0, {frame_count - 1}]",
+        )
+
+    cap = cv2.VideoCapture(str(video["path"]))
+    if not cap.isOpened():
+        raise HTTPException(status_code=500, detail="Could not open video file")
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+
+    if not ok or frame is None:
+        raise HTTPException(status_code=400, detail=f"Could not read frame {frame_idx}")
+
+    ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok_enc:
+        raise HTTPException(status_code=500, detail="Failed to encode frame")
+    return Response(content=buf.tobytes(), media_type="image/jpeg")
+
+
 @app.post("/api/process/{video_id}", response_model=JobCreateResponse)
 def start_processing(video_id: str, params: EVMParams) -> JobCreateResponse:
     with _registry_lock:
@@ -275,6 +406,7 @@ def start_processing(video_id: str, params: EVMParams) -> JobCreateResponse:
             "error": None,
             "metrics": None,
             "output_path": None,
+            "created_at": time.time(),
         }
 
     _executor.submit(_process_job_worker, job_id, video_id, params)

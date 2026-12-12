@@ -3,6 +3,7 @@ import {
   Columns2,
   Crosshair,
   Download,
+  Flame,
   Gauge,
   Loader2,
   Pause,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { JobMetrics, UploadResponse } from '../api/client';
 import { exportFramesToVideoBlob } from '../engine/videoExport';
+import { SignalChart } from './SignalChart';
 
 interface ComparisonPlayerProps {
   video: UploadResponse;
@@ -20,10 +22,12 @@ interface ComparisonPlayerProps {
   frameWidth?: number;
   frameHeight?: number;
   frameFps?: number;
+  fLow: number;
+  fHigh: number;
   metrics: JobMetrics | null;
 }
 
-type ViewMode = 'side_by_side' | 'wipe';
+type ViewMode = 'side_by_side' | 'wipe' | 'heatmap';
 
 function formatSeconds(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00.0';
@@ -32,10 +36,7 @@ function formatSeconds(sec: number): string {
   return `${mins}:${rem.toFixed(1).padStart(4, '0')}`;
 }
 
-function drawTrackingReticle(
-  ctx: CanvasRenderingContext2D,
-  box: number[],
-): void {
+function drawTrackingReticle(ctx: CanvasRenderingContext2D, box: number[]): void {
   const [cx, cy, w, h, angle] = box;
   ctx.save();
   ctx.translate(cx, cy);
@@ -46,7 +47,6 @@ function drawTrackingReticle(
   ctx.strokeRect(-w / 2, -h / 2, w, h);
   ctx.setLineDash([]);
 
-  // Center crosshair
   ctx.beginPath();
   ctx.moveTo(-6, 0);
   ctx.lineTo(6, 0);
@@ -56,6 +56,20 @@ function drawTrackingReticle(
   ctx.restore();
 }
 
+function infernoColor(v: number): [number, number, number] {
+  const t = Math.min(1, Math.max(0, v));
+  if (t < 0.33) {
+    const u = t / 0.33;
+    return [Math.round(u * 140), Math.round(u * 25), Math.round(60 + u * 110)];
+  }
+  if (t < 0.66) {
+    const u = (t - 0.33) / 0.33;
+    return [Math.round(140 + u * 105), Math.round(25 + u * 95), Math.round(170 - u * 130)];
+  }
+  const u = (t - 0.66) / 0.34;
+  return [245, Math.round(120 + u * 130), Math.round(40 + u * 140)];
+}
+
 export function ComparisonPlayer({
   video,
   resultUrl,
@@ -63,6 +77,8 @@ export function ComparisonPlayer({
   frameWidth,
   frameHeight,
   frameFps,
+  fLow,
+  fHigh,
   metrics,
 }: ComparisonPlayerProps) {
   const isBrowserFramesMode = Boolean(
@@ -79,6 +95,7 @@ export function ComparisonPlayer({
   const origCanvasRef = useRef<HTMLCanvasElement>(null);
   const magCanvasRef = useRef<HTMLCanvasElement>(null);
   const wipeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const [viewMode, setViewMode] = useState<ViewMode>('side_by_side');
   const [wipePercent, setWipePercent] = useState(50);
@@ -94,8 +111,9 @@ export function ComparisonPlayer({
   const desiredTimeRef = useRef(0);
   const wasPlayingRef = useRef(false);
 
-  const fWidth = frameWidth ?? video.browser_width ?? video.width;
-  const fHeight = frameHeight ?? video.browser_height ?? video.height;
+  // Use metrics.processed_width/height so Server-mode SVG tracking overlay aligns accurately even on >640px inputs
+  const fWidth = metrics?.processed_width ?? frameWidth ?? video.browser_width ?? video.width;
+  const fHeight = metrics?.processed_height ?? frameHeight ?? video.browser_height ?? video.height;
   const effectiveFps = frameFps ?? video.fps ?? 24;
   const totalFrames = isBrowserFramesMode
     ? Math.min(video.browser_frames!.length, magnifiedFrames!.length)
@@ -113,9 +131,13 @@ export function ComparisonPlayer({
     const magC = document.createElement('canvas');
     magC.width = fWidth;
     magC.height = fHeight;
+    const heatC = document.createElement('canvas');
+    heatC.width = fWidth;
+    heatC.height = fHeight;
     const origCtx = origC.getContext('2d');
     const magCtx = magC.getContext('2d');
-    if (!origCtx || !magCtx) return null;
+    const heatCtx = heatC.getContext('2d');
+    if (!origCtx || !magCtx || !heatCtx) return null;
 
     return {
       origC,
@@ -124,6 +146,30 @@ export function ComparisonPlayer({
       magC,
       magCtx,
       magImgData: magCtx.createImageData(fWidth, fHeight),
+      heatC,
+      heatCtx,
+      heatImgData: heatCtx.createImageData(fWidth, fHeight),
+    };
+  }, [isBrowserFramesMode, fWidth, fHeight]);
+
+  // Offscreen scratch canvases for Server-mode live Heatmap rendering
+  const serverHeatScratch = useMemo(() => {
+    if (isBrowserFramesMode) return null;
+    const c1 = document.createElement('canvas');
+    const c2 = document.createElement('canvas');
+    c1.width = 240;
+    c1.height = Math.max(96, Math.round((fHeight / Math.max(1, fWidth)) * 240));
+    c2.width = c1.width;
+    c2.height = c1.height;
+    const ctx1 = c1.getContext('2d', { willReadFrequently: true });
+    const ctx2 = c2.getContext('2d', { willReadFrequently: true });
+    if (!ctx1 || !ctx2) return null;
+    return {
+      w: c1.width,
+      h: c1.height,
+      ctx1,
+      ctx2,
+      outImg: ctx1.createImageData(c1.width, c1.height),
     };
   }, [isBrowserFramesMode, fWidth, fHeight]);
 
@@ -135,7 +181,16 @@ export function ComparisonPlayer({
       const magRgba = magnifiedFrames![idx];
       if (!origRgba || !magRgba) return;
 
-      const { origC, origCtx, origImgData, magC, magCtx, magImgData } = offscreenCanvases;
+      const {
+        origC,
+        origCtx,
+        origImgData,
+        magC,
+        magCtx,
+        magImgData,
+        heatCtx,
+        heatImgData,
+      } = offscreenCanvases;
       origImgData.data.set(origRgba);
       origCtx.putImageData(origImgData, 0, 0);
       magImgData.data.set(magRgba);
@@ -150,7 +205,7 @@ export function ComparisonPlayer({
           if (box) drawTrackingReticle(oCtx, box);
         }
         magCanvasRef.current?.getContext('2d')?.drawImage(magC, 0, 0);
-      } else {
+      } else if (viewMode === 'wipe') {
         const ctx = wipeCanvasRef.current?.getContext('2d');
         if (ctx) {
           ctx.clearRect(0, 0, fWidth, fHeight);
@@ -164,6 +219,30 @@ export function ComparisonPlayer({
           ctx.clip();
           ctx.drawImage(magC, 0, 0);
           ctx.restore();
+        }
+      } else {
+        const hData = heatImgData.data;
+        const len = origRgba.length;
+        for (let i = 0; i < len; i += 4) {
+          const r = origRgba[i];
+          const g = origRgba[i + 1];
+          const b = origRgba[i + 2];
+          const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+          const diff = Math.hypot(magRgba[i] - r, magRgba[i + 1] - g, magRgba[i + 2] - b);
+          const activity = Math.min(1, diff / 42);
+          const [hr, hg, hb] = infernoColor(activity);
+          const blend = Math.min(0.88, activity * 1.15);
+          hData[i] = Math.round(gray * (1 - blend) + hr * blend);
+          hData[i + 1] = Math.round(gray * (1 - blend) + hg * blend);
+          hData[i + 2] = Math.round(gray * (1 - blend) + hb * blend);
+          hData[i + 3] = 255;
+        }
+        const hCanvas = heatmapCanvasRef.current;
+        const hCtx = hCanvas?.getContext('2d');
+        if (hCtx) {
+          heatCtx.putImageData(heatImgData, 0, 0);
+          hCtx.drawImage(offscreenCanvases.heatC, 0, 0);
+          if (box) drawTrackingReticle(hCtx, box);
         }
       }
     },
@@ -192,6 +271,7 @@ export function ComparisonPlayer({
     drawBrowserFrameAt(currentFrameIdx);
   }, [isBrowserFramesMode, currentFrameIdx, drawBrowserFrameAt]);
 
+  // Smooth rAF loop for Browser mode playback
   useEffect(() => {
     if (!isBrowserFramesMode || !isPlaying || totalFrames === 0) return;
 
@@ -225,6 +305,58 @@ export function ComparisonPlayer({
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [isBrowserFramesMode, isPlaying, playbackRate, loop, totalFrames, effectiveFps]);
+
+  // Smooth rAF sync for Server-mode tracking reticle + live Heatmap rendering (fixes 4Hz timeupdate stutter)
+  useEffect(() => {
+    if (isBrowserFramesMode) return;
+    let rafId = 0;
+
+    const tickServer = () => {
+      const v1 = origRef.current;
+      const v2 = magRef.current;
+      if (v1) {
+        desiredTimeRef.current = v1.currentTime;
+        setCurrentTime(v1.currentTime);
+      }
+
+      if (viewMode === 'heatmap' && v1 && v2 && serverHeatScratch && v1.readyState >= 2 && v2.readyState >= 2) {
+        const { w, h, ctx1, ctx2, outImg } = serverHeatScratch;
+        ctx1.drawImage(v1, 0, 0, w, h);
+        ctx2.drawImage(v2, 0, 0, w, h);
+        const d1 = ctx1.getImageData(0, 0, w, h).data;
+        const d2 = ctx2.getImageData(0, 0, w, h).data;
+        const o = outImg.data;
+        for (let i = 0; i < d1.length; i += 4) {
+          const gray = 0.299 * d1[i] + 0.587 * d1[i + 1] + 0.114 * d1[i + 2];
+          const diff = Math.hypot(d2[i] - d1[i], d2[i + 1] - d1[i + 1], d2[i + 2] - d1[i + 2]);
+          const activity = Math.min(1, diff / 42);
+          const [hr, hg, hb] = infernoColor(activity);
+          const blend = Math.min(0.88, activity * 1.15);
+          o[i] = Math.round(gray * (1 - blend) + hr * blend);
+          o[i + 1] = Math.round(gray * (1 - blend) + hg * blend);
+          o[i + 2] = Math.round(gray * (1 - blend) + hb * blend);
+          o[i + 3] = 255;
+        }
+        const hCanvas = heatmapCanvasRef.current;
+        if (hCanvas) {
+          if (hCanvas.width !== w || hCanvas.height !== h) {
+            hCanvas.width = w;
+            hCanvas.height = h;
+          }
+          hCanvas.getContext('2d')?.putImageData(outImg, 0, 0);
+        }
+      }
+
+      if (isPlaying || viewMode === 'heatmap') {
+        rafId = requestAnimationFrame(tickServer);
+      }
+    };
+
+    if (isPlaying || viewMode === 'heatmap') {
+      rafId = requestAnimationFrame(tickServer);
+    }
+    return () => cancelAnimationFrame(rafId);
+  }, [isBrowserFramesMode, isPlaying, viewMode, serverHeatScratch]);
 
   useEffect(() => {
     desiredTimeRef.current = 0;
@@ -386,6 +518,30 @@ export function ComparisonPlayer({
       ? trackedBoxes[Math.min(currentFrameIdx, trackedBoxes.length - 1)]
       : null;
 
+  const renderServerTrackingSvg = (box: number[]) => (
+    <svg
+      viewBox={`0 0 ${fWidth} ${fHeight}`}
+      className="pointer-events-none absolute inset-0 h-full w-full"
+    >
+      <g
+        transform={`translate(${box[0]}, ${box[1]}) rotate(${((box[4] || 0) * 180) / Math.PI})`}
+      >
+        <rect
+          x={-box[2] / 2}
+          y={-box[3] / 2}
+          width={box[2]}
+          height={box[3]}
+          fill="none"
+          stroke="#22c55e"
+          strokeWidth={2}
+          strokeDasharray="5 3"
+        />
+        <line x1={-6} y1={0} x2={6} y2={0} stroke="#22c55e" strokeWidth={2} />
+        <line x1={0} y1={-6} x2={0} y2={6} stroke="#22c55e" strokeWidth={2} />
+      </g>
+    </svg>
+  );
+
   return (
     <section
       aria-label="Synchronized comparison player"
@@ -398,7 +554,7 @@ export function ComparisonPlayer({
             Original vs. Magnified
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Synchronized playback with side-by-side or split-screen wipe.
+            Synchronized playback with side-by-side, split-screen wipe, or activity heatmap.
           </p>
         </div>
 
@@ -424,7 +580,7 @@ export function ComparisonPlayer({
               type="button"
               onClick={() => setViewMode('side_by_side')}
               aria-pressed={viewMode === 'side_by_side'}
-              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
                 viewMode === 'side_by_side'
                   ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -437,7 +593,7 @@ export function ComparisonPlayer({
               type="button"
               onClick={() => setViewMode('wipe')}
               aria-pressed={viewMode === 'wipe'}
-              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
                 viewMode === 'wipe'
                   ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -445,6 +601,19 @@ export function ComparisonPlayer({
             >
               <SplitSquareHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
               Wipe
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('heatmap')}
+              aria-pressed={viewMode === 'heatmap'}
+              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                viewMode === 'heatmap'
+                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Flame className="h-3.5 w-3.5" aria-hidden="true" />
+              Heatmap
             </button>
           </div>
 
@@ -510,7 +679,10 @@ export function ComparisonPlayer({
                 className="block w-full bg-black object-contain"
               />
             ) : (
-              <div className="relative aspect-video w-full bg-black">
+              <div
+                style={{ aspectRatio: `${fWidth} / ${fHeight}` }}
+                className="relative w-full bg-black"
+              >
                 <video
                   ref={origRef}
                   src={video.original_url}
@@ -522,27 +694,7 @@ export function ComparisonPlayer({
                   onEnded={handleEnded}
                   className="block h-full w-full object-contain"
                 />
-                {activeServerBox && (
-                  <svg
-                    viewBox={`0 0 ${fWidth} ${fHeight}`}
-                    className="pointer-events-none absolute inset-0 h-full w-full"
-                  >
-                    <g
-                      transform={`translate(${activeServerBox[0]}, ${activeServerBox[1]}) rotate(${((activeServerBox[4] || 0) * 180) / Math.PI})`}
-                    >
-                      <rect
-                        x={-activeServerBox[2] / 2}
-                        y={-activeServerBox[3] / 2}
-                        width={activeServerBox[2]}
-                        height={activeServerBox[3]}
-                        fill="none"
-                        stroke="#22c55e"
-                        strokeWidth={2}
-                        strokeDasharray="5 3"
-                      />
-                    </g>
-                  </svg>
-                )}
+                {activeServerBox && renderServerTrackingSvg(activeServerBox)}
               </div>
             )}
           </div>
@@ -551,9 +703,7 @@ export function ComparisonPlayer({
             <div className="flex items-center justify-between border-b border-white/10 bg-slate-900/90 px-3 py-1.5 text-xs font-medium text-slate-100">
               <span>Magnified</span>
               <span className="font-mono text-[11px] text-slate-400">
-                {metrics
-                  ? `${metrics.processed_width}×${metrics.processed_height}`
-                  : `${fWidth}×${fHeight}`}
+                {fWidth}&times;{fHeight}
               </span>
             </div>
             {isBrowserFramesMode ? (
@@ -571,12 +721,13 @@ export function ComparisonPlayer({
                 playsInline
                 muted
                 loop={loop}
-                className="block aspect-video w-full bg-black object-contain"
+                style={{ aspectRatio: `${fWidth} / ${fHeight}` }}
+                className="block w-full bg-black object-contain"
               />
             )}
           </div>
         </div>
-      ) : (
+      ) : viewMode === 'wipe' ? (
         <div className="flex flex-col gap-3">
           <div
             style={{ aspectRatio: `${fWidth} / ${fHeight}` }}
@@ -602,6 +753,7 @@ export function ComparisonPlayer({
                   onEnded={handleEnded}
                   className="absolute inset-0 h-full w-full object-contain"
                 />
+                {activeServerBox && renderServerTrackingSvg(activeServerBox)}
                 <video
                   ref={magRef}
                   src={resultUrl ?? ''}
@@ -658,6 +810,48 @@ export function ComparisonPlayer({
               className="w-full"
             />
             <span className="w-10 text-right font-mono">{Math.round(wipePercent)}%</span>
+          </div>
+        </div>
+      ) : (
+        /* Activity Heatmap View */
+        <div className="flex flex-col gap-2">
+          <div
+            style={{ aspectRatio: `${fWidth} / ${fHeight}` }}
+            className="relative mx-auto w-full max-w-4xl overflow-hidden rounded-xl border border-[var(--accent-color)] bg-black select-none"
+          >
+            {!isBrowserFramesMode && (
+              <>
+                <video
+                  ref={origRef}
+                  src={video.original_url}
+                  playsInline
+                  muted
+                  loop={loop}
+                  onLoadedMetadata={handleLoadedMetadata}
+                  onTimeUpdate={handleOrigTimeUpdate}
+                  onEnded={handleEnded}
+                  className="hidden"
+                />
+                <video
+                  ref={magRef}
+                  src={resultUrl ?? ''}
+                  playsInline
+                  muted
+                  loop={loop}
+                  className="hidden"
+                />
+              </>
+            )}
+            <canvas
+              ref={heatmapCanvasRef}
+              width={fWidth}
+              height={fHeight}
+              className="block h-full w-full object-contain"
+            />
+            {!isBrowserFramesMode && activeServerBox && renderServerTrackingSvg(activeServerBox)}
+            <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-black/75 px-2.5 py-1 text-[11px] font-semibold text-white">
+              Activity Heatmap (|Magnified &minus; Original|)
+            </span>
           </div>
         </div>
       )}
@@ -777,6 +971,16 @@ export function ComparisonPlayer({
             )}
           </div>
         </div>
+      )}
+
+      {/* Waveform & FFT Spectrum + BPM Readout */}
+      {metrics?.signal_analysis && (
+        <SignalChart
+          analysis={metrics.signal_analysis}
+          currentTime={currentTime}
+          fLow={fLow}
+          fHigh={fHigh}
+        />
       )}
     </section>
   );

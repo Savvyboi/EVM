@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Activity,
   Camera,
@@ -7,17 +7,31 @@ import {
   Info,
   Loader2,
   RefreshCw,
+  Scissors,
   Upload,
+  Video,
   Waves,
 } from 'lucide-react';
 import type { UploadResponse } from '../api/client';
+
+export interface PendingTrimClip {
+  file: File;
+  duration: number;
+  width: number;
+  height: number;
+  previewUrl: string;
+}
 
 interface VideoUploaderProps {
   video: UploadResponse | null;
   isLoading: boolean;
   loadingLabel: string | null;
+  pendingTrim: PendingTrimClip | null;
   onUploadFile: (file: File) => void;
+  onConfirmTrim: (file: File, startTime: number, endTime: number) => void;
+  onCancelTrim: () => void;
   onLoadDemo: (signalType: 'motion' | 'color' | 'moving_arm') => void;
+  onOpenLiveCamera: () => void;
   onResetVideo: () => void;
 }
 
@@ -27,15 +41,37 @@ export function VideoUploader({
   video,
   isLoading,
   loadingLabel,
+  pendingTrim,
   onUploadFile,
+  onConfirmTrim,
+  onCancelTrim,
   onLoadDemo,
+  onOpenLiveCamera,
   onResetVideo,
 }: VideoUploaderProps) {
   const fileInputId = useId();
   const cameraInputId = useId();
+  const trimId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
+  const trimVideoRef = useRef<HTMLVideoElement>(null);
+
   const [isDragging, setIsDragging] = useState(false);
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimLen, setTrimLen] = useState(5.0);
+
+  useEffect(() => {
+    if (pendingTrim) {
+      setTrimStart(0);
+      setTrimLen(Math.min(6.0, Math.max(1.0, Number(pendingTrim.duration.toFixed(1)))));
+    }
+  }, [pendingTrim]);
+
+  useEffect(() => {
+    if (trimVideoRef.current && pendingTrim) {
+      trimVideoRef.current.currentTime = trimStart;
+    }
+  }, [trimStart, pendingTrim]);
 
   const handleFileChange = (files: FileList | null) => {
     const file = files?.[0];
@@ -43,6 +79,109 @@ export function VideoUploader({
       onUploadFile(file);
     }
   };
+
+  if (pendingTrim) {
+    const maxStart = Math.max(0, Number((pendingTrim.duration - 1.0).toFixed(1)));
+    const safeLen = Math.min(6.0, Number((pendingTrim.duration - trimStart).toFixed(1)));
+    const actualLen = Math.min(trimLen, safeLen);
+    const endTime = Number((trimStart + actualLen).toFixed(1));
+
+    return (
+      <section
+        aria-label="Trim video clip"
+        className="flex flex-col gap-4 rounded-2xl border border-[var(--accent-color)] bg-[var(--bg-surface)] p-4 shadow-xs sm:p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Scissors className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              Select up to 6s Window ({pendingTrim.file.name})
+            </h2>
+          </div>
+          <span className="font-mono text-xs text-[var(--text-muted)]">
+            Total {pendingTrim.duration.toFixed(1)}s
+          </span>
+        </div>
+
+        <video
+          ref={trimVideoRef}
+          src={pendingTrim.previewUrl}
+          controls
+          playsInline
+          muted
+          className="mx-auto max-h-60 w-full max-w-xl rounded-xl border border-[var(--border-strong)] bg-black object-contain"
+        />
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor={`${trimId}-start`} className="font-medium text-[var(--text-secondary)]">
+                Start Time
+              </label>
+              <span className="font-mono font-semibold">{trimStart.toFixed(1)}s</span>
+            </div>
+            <input
+              id={`${trimId}-start`}
+              type="range"
+              min={0}
+              max={maxStart}
+              step={0.2}
+              value={trimStart}
+              onChange={(e) => setTrimStart(Number(e.target.value))}
+              className="w-full"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label htmlFor={`${trimId}-len`} className="font-medium text-[var(--text-secondary)]">
+                Clip Length (max 6s)
+              </label>
+              <span className="font-mono font-semibold">
+                {actualLen.toFixed(1)}s ({trimStart.toFixed(1)}–{endTime.toFixed(1)}s)
+              </span>
+            </div>
+            <input
+              id={`${trimId}-len`}
+              type="range"
+              min={1.0}
+              max={Math.max(1.0, safeLen)}
+              step={0.2}
+              value={actualLen}
+              onChange={(e) => setTrimLen(Number(e.target.value))}
+              className="w-full"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap justify-end gap-2">
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={onCancelTrim}
+            className="min-h-[40px] cursor-pointer rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => onConfirmTrim(pendingTrim.file, trimStart, endTime)}
+            className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl bg-[var(--accent-color)] px-4 py-2 text-xs font-semibold text-[var(--accent-text)] shadow-xs hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          >
+            {isLoading ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                {loadingLabel ?? 'Decoding...'}
+              </>
+            ) : (
+              'Decode Selected Clip'
+            )}
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   if (video) {
     return (
@@ -200,6 +339,16 @@ export function VideoUploader({
           >
             <Upload className="h-4 w-4" aria-hidden="true" />
             Choose Video
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={onOpenLiveCamera}
+            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-3.5 py-2.5 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] hover:text-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
+          >
+            <Video className="h-4 w-4 text-[var(--accent-color)]" aria-hidden="true" />
+            Live Camera
           </button>
         </div>
 

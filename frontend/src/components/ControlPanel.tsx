@@ -7,6 +7,7 @@ import {
   Loader2,
   Play,
   SlidersHorizontal,
+  Sparkles,
   Waves,
 } from 'lucide-react';
 import type { EngineMode, EVMParams, JobStatusResponse, UploadResponse } from '../api/client';
@@ -17,6 +18,8 @@ interface ControlPanelProps {
   params: EVMParams;
   onChange: (next: EVMParams) => void;
   onRun: () => void;
+  onAutoDetectBand?: () => void;
+  isAutoDetecting?: boolean;
   job: JobStatusResponse | null;
   isProcessing: boolean;
 }
@@ -116,6 +119,8 @@ export function ControlPanel({
   params,
   onChange,
   onRun,
+  onAutoDetectBand,
+  isAutoDetecting = false,
   job,
   isProcessing,
 }: ControlPanelProps) {
@@ -304,54 +309,77 @@ export function ControlPanel({
         />
       </div>
 
-      {/* Essential Control 2: Auto-clamping Frequency Band */}
-      <div className="grid grid-cols-2 gap-3">
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label
-              htmlFor={`${baseId}-flow`}
-              className="font-medium text-[var(--text-secondary)]"
+      {/* Essential Control 2: Auto-clamping Frequency Band + Auto-Detect */}
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-[var(--text-secondary)]">
+            Frequency Band
+          </span>
+          {onAutoDetectBand && (
+            <button
+              type="button"
+              disabled={isAutoDetecting || isProcessing}
+              onClick={onAutoDetectBand}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-color)] transition hover:border-[var(--accent-color)] disabled:opacity-50"
             >
-              Low Hz
-            </label>
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.f_low.toFixed(2)}
-            </span>
-          </div>
-          <input
-            id={`${baseId}-flow`}
-            type="range"
-            min={0.05}
-            max={maxFreqSlider}
-            step={0.05}
-            value={params.f_low}
-            onChange={(e) => handleLowFreqChange(Number(e.target.value))}
-            className="w-full"
-          />
+              {isAutoDetecting ? (
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-3 w-3" aria-hidden="true" />
+              )}
+              Auto-Detect Hz
+            </button>
+          )}
         </div>
 
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <label
-              htmlFor={`${baseId}-fhigh`}
-              className="font-medium text-[var(--text-secondary)]"
-            >
-              High Hz
-            </label>
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {params.f_high.toFixed(2)}
-            </span>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label
+                htmlFor={`${baseId}-flow`}
+                className="font-medium text-[var(--text-secondary)]"
+              >
+                Low Hz
+              </label>
+              <span className="font-mono font-semibold text-[var(--text-primary)]">
+                {params.f_low.toFixed(2)}
+              </span>
+            </div>
+            <input
+              id={`${baseId}-flow`}
+              type="range"
+              min={0.05}
+              max={maxFreqSlider}
+              step={0.05}
+              value={params.f_low}
+              onChange={(e) => handleLowFreqChange(Number(e.target.value))}
+              className="w-full"
+            />
           </div>
-          <input
-            id={`${baseId}-fhigh`}
-            type="range"
-            min={0.1}
-            max={maxFreqSlider}
-            step={0.05}
-            value={params.f_high}
-            onChange={(e) => handleHighFreqChange(Number(e.target.value))}
-            className="w-full"
-          />
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <label
+                htmlFor={`${baseId}-fhigh`}
+                className="font-medium text-[var(--text-secondary)]"
+              >
+                High Hz
+              </label>
+              <span className="font-mono font-semibold text-[var(--text-primary)]">
+                {params.f_high.toFixed(2)}
+              </span>
+            </div>
+            <input
+              id={`${baseId}-fhigh`}
+              type="range"
+              min={0.1}
+              max={maxFreqSlider}
+              step={0.05}
+              value={params.f_high}
+              onChange={(e) => handleHighFreqChange(Number(e.target.value))}
+              className="w-full"
+            />
+          </div>
         </div>
       </div>
 
@@ -488,80 +516,145 @@ export function ControlPanel({
 
         <div className="flex flex-col gap-4 border-t border-[var(--border-subtle)] px-3.5 py-3.5">
           {/* Signal Mode Override */}
-          <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-[var(--text-secondary)]">
-              Magnification Type
-            </span>
-            <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-surface)] p-1">
-              <button
-                type="button"
-                onClick={() => handleModeSwitch('motion')}
-                aria-pressed={params.mode === 'motion'}
-                className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                  params.mode === 'motion'
-                    ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                <Waves className="h-3.5 w-3.5" aria-hidden="true" />
-                Motion
-              </button>
-              <button
-                type="button"
-                onClick={() => handleModeSwitch('color')}
-                aria-pressed={params.mode === 'color'}
-                className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                  params.mode === 'color'
-                    ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-                Color
-              </button>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                Magnification Type
+              </span>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-surface)] p-1">
+                <button
+                  type="button"
+                  onClick={() => handleModeSwitch('motion')}
+                  aria-pressed={params.mode === 'motion'}
+                  className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                    params.mode === 'motion'
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Waves className="h-3.5 w-3.5" aria-hidden="true" />
+                  Motion
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleModeSwitch('color')}
+                  aria-pressed={params.mode === 'color'}
+                  className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                    params.mode === 'color'
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                  Color
+                </button>
+              </div>
             </div>
+
+            {params.mode === 'motion' && (
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor={`${baseId}-motion-algo`}
+                  className="text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  Motion Algorithm
+                </label>
+                <select
+                  id={`${baseId}-motion-algo`}
+                  value={params.motion_algorithm}
+                  onChange={(e) =>
+                    onChange({
+                      ...params,
+                      motion_algorithm: e.target.value as 'riesz' | 'linear',
+                    })
+                  }
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
+                >
+                  <option value="riesz">Phase-Based Riesz (Cleaner)</option>
+                  <option value="linear">Classic Linear Laplacian</option>
+                </select>
+              </div>
+            )}
           </div>
 
-          {/* Non-rigid flex refinement + ROI crop */}
-          {params.stabilize && params.tracking_mode === 'object_track' && (
-            <label
-              htmlFor={`${baseId}-nonrigid`}
-              className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
-            >
-              <input
-                id={`${baseId}-nonrigid`}
-                type="checkbox"
-                className="visually-hidden h-4 w-4"
-                checked={params.non_rigid_refinement}
-                onChange={(e) =>
-                  onChange({ ...params, non_rigid_refinement: e.target.checked })
-                }
-              />
-              <span>Compensate Limb Flex (Non-Rigid Mesh)</span>
-            </label>
-          )}
+          {/* Stabilization & Exposure Options */}
+          <div className="flex flex-col gap-2">
+            {params.stabilize && params.mode === 'motion' && (
+              <label
+                htmlFor={`${baseId}-bandsplit`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-bandsplit`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.band_split_stabilization}
+                  onChange={(e) =>
+                    onChange({ ...params, band_split_stabilization: e.target.checked })
+                  }
+                />
+                <span>Band-Split Stabilization (keep rigid tremors intact)</span>
+              </label>
+            )}
 
-          {params.roi !== null && (
-            <label
-              htmlFor={`${baseId}-roicrop`}
-              className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
-            >
-              <input
-                id={`${baseId}-roicrop`}
-                type="checkbox"
-                className="visually-hidden h-4 w-4"
-                checked={params.tracking_mode === 'roi_crop'}
-                onChange={(e) =>
-                  onChange({
-                    ...params,
-                    stabilize: true,
-                    tracking_mode: e.target.checked ? 'roi_crop' : 'object_track',
-                  })
-                }
-              />
-              <span>Static ROI Crop Only (no rotation/scale tracking)</span>
-            </label>
-          )}
+            {params.stabilize && params.tracking_mode === 'object_track' && (
+              <label
+                htmlFor={`${baseId}-nonrigid`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-nonrigid`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.non_rigid_refinement}
+                  onChange={(e) =>
+                    onChange({ ...params, non_rigid_refinement: e.target.checked })
+                  }
+                />
+                <span>Compensate Limb Flex (Non-Rigid Mesh)</span>
+              </label>
+            )}
+
+            {params.mode === 'color' && (
+              <label
+                htmlFor={`${baseId}-exposure`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-exposure`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.compensate_exposure}
+                  onChange={(e) =>
+                    onChange({ ...params, compensate_exposure: e.target.checked })
+                  }
+                />
+                <span>Compensate Camera Exposure Flicker</span>
+              </label>
+            )}
+
+            {params.roi !== null && (
+              <label
+                htmlFor={`${baseId}-roicrop`}
+                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+              >
+                <input
+                  id={`${baseId}-roicrop`}
+                  type="checkbox"
+                  className="visually-hidden h-4 w-4"
+                  checked={params.tracking_mode === 'roi_crop'}
+                  onChange={(e) =>
+                    onChange({
+                      ...params,
+                      stabilize: true,
+                      tracking_mode: e.target.checked ? 'roi_crop' : 'object_track',
+                    })
+                  }
+                />
+                <span>Static ROI Crop Only (no rotation/scale tracking)</span>
+              </label>
+            )}
+          </div>
 
           {/* Filter & Levels */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

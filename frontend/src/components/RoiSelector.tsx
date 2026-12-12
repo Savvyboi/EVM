@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Crosshair, Eraser } from 'lucide-react';
-import type { UploadResponse } from '../api/client';
+import { getServerFrameUrl, type EngineMode, type UploadResponse } from '../api/client';
 
 export type RoiBox = [number, number, number, number];
 
 interface RoiSelectorProps {
   video: UploadResponse;
+  engineMode: EngineMode;
   roi: RoiBox | null;
+  referenceFrame: number;
   onChange: (roi: RoiBox | null) => void;
+  onReferenceFrameChange: (frameIdx: number) => void;
 }
 
 interface Point {
@@ -15,10 +18,19 @@ interface Point {
   y: number;
 }
 
-export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
+export function RoiSelector({
+  video,
+  engineMode,
+  roi,
+  referenceFrame,
+  onChange,
+  onReferenceFrameChange,
+}: RoiSelectorProps) {
+  const refInputId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
+  const browserFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [imageReady, setImageReady] = useState(false);
   const [dragStart, setDragStart] = useState<Point | null>(null);
@@ -28,15 +40,49 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
     height: 0,
   });
 
+  const hasBrowserFrames = Boolean(
+    video.browser_frames && video.browser_frames.length > 0 && video.browser_width && video.browser_height,
+  );
+
+  // Reusable ImageData for instant browser reference frame scrubbing
+  const refImgData = useMemo(() => {
+    if (!hasBrowserFrames) return null;
+    const c = document.createElement('canvas');
+    c.width = video.browser_width!;
+    c.height = video.browser_height!;
+    browserFrameCanvasRef.current = c;
+    const ctx = c.getContext('2d');
+    return ctx ? { ctx, imgData: ctx.createImageData(c.width, c.height) } : null;
+  }, [hasBrowserFrames, video.browser_width, video.browser_height]);
+
   useEffect(() => {
+    if (hasBrowserFrames && refImgData) {
+      const idx = Math.max(0, Math.min(video.browser_frames!.length - 1, referenceFrame));
+      refImgData.imgData.data.set(video.browser_frames![idx]);
+      refImgData.ctx.putImageData(refImgData.imgData, 0, 0);
+      setImageReady(true);
+      return;
+    }
+
     setImageReady(false);
     const img = new Image();
     img.onload = () => {
       imageRef.current = img;
       setImageReady(true);
     };
-    img.src = video.thumbnail_data_url;
-  }, [video.thumbnail_data_url]);
+    img.src =
+      referenceFrame === 0 || engineMode === 'browser'
+        ? video.thumbnail_data_url
+        : getServerFrameUrl(video.video_id, referenceFrame);
+  }, [
+    hasBrowserFrames,
+    refImgData,
+    referenceFrame,
+    video.browser_frames,
+    video.thumbnail_data_url,
+    video.video_id,
+    engineMode,
+  ]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -59,8 +105,10 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    const img = imageRef.current;
-    if (!canvas || !img || !imageReady || canvasSize.width === 0 || canvasSize.height === 0) {
+    const source: CanvasImageSource | null = hasBrowserFrames
+      ? browserFrameCanvasRef.current
+      : imageRef.current;
+    if (!canvas || !source || !imageReady || canvasSize.width === 0 || canvasSize.height === 0) {
       return;
     }
 
@@ -81,7 +129,7 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
     const w = canvasSize.width;
     const h = canvasSize.height;
     ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
+    ctx.drawImage(source, 0, 0, w, h);
 
     if (activeRoi) {
       const [rx, ry, rw, rh] = activeRoi;
@@ -140,7 +188,7 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
     }
 
     ctx.restore();
-  }, [activeRoi, canvasSize, imageReady, video.height, video.width]);
+  }, [activeRoi, canvasSize, imageReady, video.height, video.width, hasBrowserFrames, referenceFrame]);
 
   const clientToVideoCoords = useCallback(
     (clientX: number, clientY: number): Point => {
@@ -201,6 +249,8 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
     onChange(box);
   };
 
+  const maxFrameIdx = Math.max(0, video.frame_count - 1);
+
   return (
     <section
       aria-label="Region of Interest selector"
@@ -250,9 +300,30 @@ export function RoiSelector({ video, roi, onChange }: RoiSelectorProps) {
         />
       </div>
 
-      <p className="mt-2.5 text-xs text-[var(--text-muted)]">
-        Drag a box on a moving object (e.g., arm or wrist) to lock onto it, or leave empty for
-        full-frame stabilization.
+      {maxFrameIdx > 0 && (
+        <div className="mt-3 flex items-center gap-3 text-xs text-[var(--text-muted)]">
+          <label htmlFor={refInputId} className="shrink-0 font-medium text-[var(--text-secondary)]">
+            Anchor Frame
+          </label>
+          <input
+            id={refInputId}
+            type="range"
+            min={0}
+            max={maxFrameIdx}
+            step={1}
+            value={Math.min(referenceFrame, maxFrameIdx)}
+            onChange={(e) => onReferenceFrameChange(Number(e.target.value))}
+            className="w-full"
+          />
+          <span className="w-16 text-right font-mono">
+            {referenceFrame + 1}/{video.frame_count}
+          </span>
+        </div>
+      )}
+
+      <p className="mt-2 text-xs text-[var(--text-muted)]">
+        Pick a crisp anchor frame and drag a box on a moving object (e.g., arm or wrist) to lock
+        onto it, or leave empty for full-frame stabilization.
       </p>
     </section>
   );

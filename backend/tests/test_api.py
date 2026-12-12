@@ -43,6 +43,16 @@ def test_synthetic_demo_process_and_stream_result(tmp_path: Path):
     assert orig_resp.status_code == 200
     assert len(orig_resp.content) > 10_000
 
+    frame_resp = client.get(f"/api/videos/{video['video_id']}/frame/10")
+    assert frame_resp.status_code == 200
+    assert frame_resp.headers["content-type"].startswith("image/jpeg")
+    assert len(frame_resp.content) > 1000
+
+    oob_resp = client.get(f"/api/videos/{video['video_id']}/frame/9999")
+    assert oob_resp.status_code == 400
+    missing_resp = client.get("/api/videos/nonexistent_id/frame/0")
+    assert missing_resp.status_code == 404
+
     proc_resp = client.post(
         f"/api/process/{video['video_id']}",
         json={
@@ -68,6 +78,8 @@ def test_synthetic_demo_process_and_stream_result(tmp_path: Path):
     assert job["status"] == "completed", f"Job failed: {job.get('error')}"
     assert job["progress"] == 100.0
     assert job["metrics"]["stabilization_reduction_pct"] > 90.0
+    assert job["metrics"]["signal_analysis"] is not None
+    assert len(job["metrics"]["signal_analysis"]["waveform"]) == 150
 
     res_resp = client.get(job["result_url"])
     assert res_resp.status_code == 200

@@ -9,14 +9,14 @@ A mobile-ready web application for amplifying subtle color changes (such as huma
 
 The app automatically chooses the best engine available:
 
-1. **On-Device Browser Engine (`frontend/src/engine/`)** — Default on GitHub Pages and mobile browsers (iOS Safari & Android Chrome):
-   - Runs **100% locally on your phone or browser** inside a dedicated Web Worker (`evm.worker.ts`) with zero server upload or `SharedArrayBuffer` dependency.
-   - **Stabilizer (`stabilizer.ts`)**: Coarse-to-fine 4-DOF Similarity Inverse-Compositional Lucas-Kanade (IC-LK) with Huber IRLS weighting, illumination normalization, foreground-weighted ROI object tracking (for independently moving/rotating targets like an arm), and coarse regularized non-rigid mesh refinement.
-   - **EVM (`evm.ts`)**: NTSC RGB ↔ YIQ conversion, Gaussian & Laplacian pyramids, exact-length Bluestein FFT ideal bandpass & 2nd-order zero-phase Butterworth `filtfilt`, Wu et al. spatial-wavelength attenuation, elliptical foreground-affinity feathered ROI Crop & Lock / Moving Object tracking, and inverse delta unwarping.
-   - **Mobile Video I/O (`videoDecode.ts`, `videoExport.ts`)**: Camera capture (`capture="environment"`), memory-safe downscaled frame extraction, smooth Canvas2D side-by-side / wipe playback with live tracking reticle overlay, and WebCodecs (`mp4-muxer`) / `MediaRecorder` MP4 export.
+1. **On-Device Browser Engine (`frontend/src/engine/`)** — Default on GitHub Pages and mobile browsers (iOS Safari & Android Chrome) with **Offline PWA support** (`manifest.webmanifest` + `sw.js`):
+   - Runs **100% locally on your phone or browser** inside a persistent Web Worker (`evm.worker.ts`) with stabilization caching across parameter tweaks and zero server upload or `SharedArrayBuffer` dependency.
+   - **Stabilizer (`stabilizer.ts`)**: Float32 coarse-to-fine 4-DOF Similarity IC-LK with Huber IRLS weighting, illumination normalization, foreground-weighted ROI object tracking (for independently moving/rotating targets like an arm), **Band-Split Trajectory Smoothing** (cancels macro swing while preserving rigid tremors), arbitrary anchor frame selection, and coarse non-rigid mesh refinement.
+   - **EVM (`evm.ts`)**: **Phase-Based Riesz Pyramid** motion magnification + classic linear Laplacian & Gaussian color magnification, detrended Radix-2 FFT & zero-phase Butterworth `filtfilt`, exposure flicker compensation, in-place pyramid filtering, **Signal Waveform / FFT Spectrum & BPM readout**, and **Auto-Detect Hz**.
+   - **Mobile Video I/O & Live Viewfinder (`videoDecode.ts`, `videoExport.ts`, `LiveCameraMode.tsx`)**: Camera capture (`capture="environment"`), interactive **6s Clip Trimmer**, **Real-Time Live Camera Mode**, Canvas2D Side-by-Side / Wipe / **Activity Heatmap** playback with live tracking reticle, and WebCodecs (`mp4-muxer`) / `MediaRecorder` MP4 export.
 
 2. **Local Python API Engine (`backend/`)** — Automatically used when running the FastAPI server locally:
-   - **FastAPI + OpenCV + NumPy/SciPy + FFmpeg (`libx264`)**: Supports full-resolution video processing via Shi-Tomasi + forward-backward LK optical flow (`stabilizer.py`), Moving-Object 4-DOF similarity tracking + Farneback coarse non-rigid refinement, Gaussian/Laplacian pyramids (`pyramids.py`), temporal filters (`temporal_filter.py`), and H.264 MP4 streaming (`main.py`).
+   - **FastAPI + OpenCV + NumPy/SciPy + FFmpeg (`libx264`)**: Supports full-resolution float32 processing via Shi-Tomasi + forward-backward LK optical flow (`stabilizer.py`), Moving-Object 4-DOF similarity tracking + Band-Split smoothing + Farneback coarse non-rigid refinement, Phase-Based Riesz & linear pyramids, temporal filters with detrending, Signal Spectrum/BPM analysis, and automatic artifact cleanup (`main.py`).
 
 ## Prerequisites (Local Development)
 

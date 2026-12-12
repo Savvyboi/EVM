@@ -20,6 +20,16 @@ class UploadResponse(BaseModel):
     default_roi: list[int] | None = None
 
 
+class SignalSpectrum(BaseModel):
+    times: list[float]
+    waveform: list[float]
+    freqs: list[float]
+    magnitudes: list[float]
+    peak_freq_hz: float | None = None
+    peak_bpm: float | None = None
+    snr: float | None = None
+
+
 class EVMParams(BaseModel):
     mode: Literal["color", "motion"] = "motion"
     alpha: float = Field(20.0, ge=0.0, le=200.0)
@@ -35,6 +45,10 @@ class EVMParams(BaseModel):
     output_stabilized: bool = True
     roi: list[int] | None = None
     full_resolution: bool = False
+    motion_algorithm: Literal["riesz", "linear"] = "riesz"
+    band_split_stabilization: bool = True
+    compensate_exposure: bool = True
+    reference_frame: int = Field(0, ge=0)
 
     @field_validator("roi")
     @classmethod
@@ -72,6 +86,7 @@ class JobMetrics(BaseModel):
     stabilization_reduction_pct: float | None = None
     stabilization_scope: Literal["frame", "roi"] | None = None
     tracked_boxes: list[list[float]] | None = None
+    signal_analysis: SignalSpectrum | None = None
 
 
 class JobStatusResponse(BaseModel):

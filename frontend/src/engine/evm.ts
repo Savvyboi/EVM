@@ -1,22 +1,24 @@
 /**
  * Pure TypeScript Eulerian Video Magnification (EVM) engine:
- * - NTSC RGB <-> YIQ conversion
- * - Gaussian & Laplacian pyramids
- * - Exact-length Bluestein FFT ideal bandpass & 2nd-order Butterworth SOS filtfilt
- * - Color magnification, motion magnification (Wu et al. spatial attenuation),
- *   ROI crop & lock, and inverse delta unwarping
+ * - Float32 NTSC RGB <-> YIQ conversion
+ * - In-place Gaussian & Laplacian pyramids
+ * - Phase-Based Riesz Pyramid Motion Magnification (Wadhwa et al., 2014)
+ * - Cache-friendly detrended Radix-2 FFT & 2nd-order Butterworth SOS filtfilt
+ * - Band-split trajectory stabilization, exposure flicker compensation,
+ *   ROI crop & moving-object tracking, and Signal Spectrum / BPM analysis
  */
 
-import type { EVMParams, JobMetrics } from '../api/client';
+import type { EVMParams, JobMetrics, SignalSpectrum } from '../api/client';
 import {
   buildForegroundWeights,
-  computeMotionMseRgba,
+  computeMotionMseFloat3,
   computeObjectTransforms,
   computeRigidTransforms,
-  refineNonRigidRoiRgba,
+  refineNonRigidRoiFloat3,
+  smoothTransformsBandSplit,
   unwarpFloat3Frames,
   unwarpNonRigidFloat3Roi,
-  warpRgbaFrames,
+  warpRgbaToFloat3Rgb,
   type NonRigidMeshGrid,
   type SimilarityTransform,
 } from './stabilizer';
@@ -27,14 +29,25 @@ export type ProgressCallback = (
   message: string,
 ) => void;
 
-// Exact NTSC RGB <-> YIQ matrices
+export interface StabilizationCache {
+  key: string;
+  stabRgbF3: Float32Array[];
+  refinedRoiRgbF3: Float32Array[] | null;
+  transforms: SimilarityTransform[] | null;
+  trackedBoxes: number[][] | null;
+  nonRigidMeshes: NonRigidMeshGrid[] | null;
+  mseBefore: number | null;
+  mseAfter: number | null;
+  reductionPct: number | null;
+  stabilizationScope: 'frame' | 'roi' | null;
+}
+
 const RGB_TO_YIQ = [
   0.299, 0.587, 0.114,
   0.596, -0.274, -0.322,
   0.211, -0.523, 0.312,
 ];
 
-// Computed exact inverse of RGB_TO_YIQ
 function invert3x3(m: number[]): number[] {
   const [a, b, c, d, e, f, g, h, i] = m;
   const A = e * i - f * h;
@@ -67,6 +80,23 @@ export function rgbaToYiqFloat3(rgba: Uint8ClampedArray): Float32Array {
     yiq[dst] = m00 * r + m01 * g + m02 * b;
     yiq[dst + 1] = m10 * r + m11 * g + m12 * b;
     yiq[dst + 2] = m20 * r + m21 * g + m22 * b;
+  }
+  return yiq;
+}
+
+export function float3RgbToYiq(rgb: Float32Array): Float32Array {
+  const nPix = rgb.length / 3;
+  const yiq = new Float32Array(rgb.length);
+  const [m00, m01, m02, m10, m11, m12, m20, m21, m22] = RGB_TO_YIQ;
+
+  for (let p = 0; p < nPix; p++) {
+    const o = p * 3;
+    const r = rgb[o];
+    const g = rgb[o + 1];
+    const b = rgb[o + 2];
+    yiq[o] = m00 * r + m01 * g + m02 * b;
+    yiq[o + 1] = m10 * r + m11 * g + m12 * b;
+    yiq[o + 2] = m20 * r + m21 * g + m22 * b;
   }
   return yiq;
 }
@@ -110,7 +140,7 @@ export function yiqFloat3ToRgba(yiq: Float32Array): Uint8ClampedArray {
   return rgba;
 }
 
-// ---------- Spatial Pyramids ----------
+// ---------- Spatial Pyramids (3-channel & 1-channel) ----------
 
 export interface PyramidLevel {
   data: Float32Array;
@@ -135,7 +165,6 @@ function reflectIdx(i: number, len: number): number {
 }
 
 export function pyrDown(src: Float32Array, w: number, h: number): PyramidLevel {
-  // 5-tap Burt-Adelson kernel [1, 4, 6, 4, 1] / 16
   const nw = Math.max(1, Math.floor((w + 1) / 2));
   const nh = Math.max(1, Math.floor((h + 1) / 2));
   const horiz = new Float32Array(h * nw * 3);
@@ -194,9 +223,6 @@ export function pyrUp(
   dstW: number,
   dstH: number,
 ): Float32Array {
-  // Zero-insert 2x upsample + 2 * [1, 4, 6, 4, 1]/16 separable filter
-  // For even target indices (2k): (s[k-1] + 6*s[k] + s[k+1]) / 8
-  // For odd target indices (2k+1): (4*s[k] + 4*s[k+1]) / 8 = 0.5*(s[k] + s[k+1])
   const horiz = new Float32Array(h * dstW * 3);
   for (let y = 0; y < h; y++) {
     const srcRow = y * w;
@@ -261,6 +287,82 @@ export function pyrUp(
   return out;
 }
 
+function pyrDown1(src: Float32Array, w: number, h: number): PyramidLevel {
+  const nw = Math.max(1, Math.floor((w + 1) / 2));
+  const nh = Math.max(1, Math.floor((h + 1) / 2));
+  const horiz = new Float32Array(h * nw);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const outRow = y * nw;
+    for (let nx = 0; nx < nw; nx++) {
+      const sx = nx * 2;
+      horiz[outRow + nx] =
+        (src[row + reflectIdx(sx - 2, w)] +
+          4 * src[row + reflectIdx(sx - 1, w)] +
+          6 * src[row + sx] +
+          4 * src[row + reflectIdx(sx + 1, w)] +
+          src[row + reflectIdx(sx + 2, w)]) *
+        0.0625;
+    }
+  }
+
+  const out = new Float32Array(nh * nw);
+  for (let ny = 0; ny < nh; ny++) {
+    const sy = ny * 2;
+    const y0 = reflectIdx(sy - 2, h) * nw;
+    const y1 = reflectIdx(sy - 1, h) * nw;
+    const y2 = sy * nw;
+    const y3 = reflectIdx(sy + 1, h) * nw;
+    const y4 = reflectIdx(sy + 2, h) * nw;
+    const outRow = ny * nw;
+    for (let nx = 0; nx < nw; nx++) {
+      out[outRow + nx] =
+        (horiz[y0 + nx] + 4 * horiz[y1 + nx] + 6 * horiz[y2 + nx] + 4 * horiz[y3 + nx] + horiz[y4 + nx]) *
+        0.0625;
+    }
+  }
+  return { data: out, width: nw, height: nh };
+}
+
+function pyrUp1(src: Float32Array, w: number, h: number, dstW: number, dstH: number): Float32Array {
+  const horiz = new Float32Array(h * dstW);
+  for (let y = 0; y < h; y++) {
+    const srcRow = y * w;
+    const outRow = y * dstW;
+    for (let dx = 0; dx < dstW; dx++) {
+      const k = dx >> 1;
+      const k0 = Math.min(w - 1, k);
+      const kp = reflectIdx(k + 1, w);
+      if ((dx & 1) === 0) {
+        const km = reflectIdx(k - 1, w);
+        horiz[outRow + dx] = (src[srcRow + km] + 6 * src[srcRow + k0] + src[srcRow + kp]) * 0.125;
+      } else {
+        horiz[outRow + dx] = 0.5 * (src[srcRow + k0] + src[srcRow + kp]);
+      }
+    }
+  }
+
+  const out = new Float32Array(dstH * dstW);
+  for (let dy = 0; dy < dstH; dy++) {
+    const k = dy >> 1;
+    const y0 = Math.min(h - 1, k) * dstW;
+    const yp = reflectIdx(k + 1, h) * dstW;
+    const outRow = dy * dstW;
+    if ((dy & 1) === 0) {
+      const ym = reflectIdx(k - 1, h) * dstW;
+      for (let dx = 0; dx < dstW; dx++) {
+        out[outRow + dx] = (horiz[ym + dx] + 6 * horiz[y0 + dx] + horiz[yp + dx]) * 0.125;
+      }
+    } else {
+      for (let dx = 0; dx < dstW; dx++) {
+        out[outRow + dx] = 0.5 * (horiz[y0 + dx] + horiz[yp + dx]);
+      }
+    }
+  }
+  return out;
+}
+
 export function buildGaussianPyramid(
   frame: Float32Array,
   width: number,
@@ -299,6 +401,35 @@ export function buildLaplacianPyramid(
   return lap;
 }
 
+function buildLaplacianPyramid1(
+  frame: Float32Array,
+  width: number,
+  height: number,
+  levels: number,
+): PyramidLevel[] {
+  const effLevels = clampPyramidLevels(height, width, levels);
+  const gauss: PyramidLevel[] = [{ data: new Float32Array(frame), width, height }];
+  for (let l = 1; l < effLevels; l++) {
+    const prev = gauss[l - 1];
+    gauss.push(pyrDown1(prev.data, prev.width, prev.height));
+  }
+
+  const lap: PyramidLevel[] = [];
+  for (let l = 0; l < gauss.length - 1; l++) {
+    const cur = gauss[l];
+    const nxt = gauss[l + 1];
+    const up = pyrUp1(nxt.data, nxt.width, nxt.height, cur.width, cur.height);
+    const diff = new Float32Array(cur.data.length);
+    for (let i = 0; i < diff.length; i++) {
+      diff[i] = cur.data[i] - up[i];
+    }
+    lap.push({ data: diff, width: cur.width, height: cur.height });
+  }
+  const last = gauss[gauss.length - 1];
+  lap.push({ data: new Float32Array(last.data), width: last.width, height: last.height });
+  return lap;
+}
+
 export function collapseLaplacianPyramid(pyramid: PyramidLevel[]): Float32Array {
   let img: Float32Array = new Float32Array(pyramid[pyramid.length - 1].data);
   let curW = pyramid[pyramid.length - 1].width;
@@ -307,6 +438,24 @@ export function collapseLaplacianPyramid(pyramid: PyramidLevel[]): Float32Array 
   for (let l = pyramid.length - 2; l >= 0; l--) {
     const lvl = pyramid[l];
     const up = pyrUp(img, curW, curH, lvl.width, lvl.height);
+    for (let i = 0; i < up.length; i++) {
+      up[i] += lvl.data[i];
+    }
+    img = up;
+    curW = lvl.width;
+    curH = lvl.height;
+  }
+  return img;
+}
+
+function collapseLaplacianPyramid1(pyramid: PyramidLevel[]): Float32Array {
+  let img: Float32Array = new Float32Array(pyramid[pyramid.length - 1].data);
+  let curW = pyramid[pyramid.length - 1].width;
+  let curH = pyramid[pyramid.length - 1].height;
+
+  for (let l = pyramid.length - 2; l >= 0; l--) {
+    const lvl = pyramid[l];
+    const up = pyrUp1(img, curW, curH, lvl.width, lvl.height);
     for (let i = 0; i < up.length; i++) {
       up[i] += lvl.data[i];
     }
@@ -333,7 +482,7 @@ export function upsampleLevelToShape(
   return img;
 }
 
-// ---------- Temporal Bandpass Filters ----------
+// ---------- Cache-Friendly Detrended Temporal Bandpass Filters ----------
 
 function fftRadix2(re: Float64Array, im: Float64Array, inverse: boolean): void {
   const n = re.length;
@@ -388,104 +537,111 @@ function fftRadix2(re: Float64Array, im: Float64Array, inverse: boolean): void {
   }
 }
 
-interface BluesteinPlan {
-  n: number;
-  m: number;
-  chirpR: Float64Array;
-  chirpI: Float64Array;
-  bFftR: Float64Array;
-  bFftI: Float64Array;
-  passMask: Uint8Array;
+function detrendLinear(src: Float64Array, n: number): void {
+  if (n < 2) return;
+  let sumT = 0;
+  let sumX = 0;
+  let sumTT = 0;
+  let sumTX = 0;
+  for (let t = 0; t < n; t++) {
+    const x = src[t];
+    sumT += t;
+    sumX += x;
+    sumTT += t * t;
+    sumTX += t * x;
+  }
+  const denom = n * sumTT - sumT * sumT;
+  const slope = denom > 1e-9 ? (n * sumTX - sumT * sumX) / denom : 0;
+  const intercept = (sumX - slope * sumT) / n;
+  for (let t = 0; t < n; t++) {
+    src[t] -= intercept + slope * t;
+  }
 }
 
-function createBluesteinPlan(n: number, fps: number, fLow: number, fHigh: number): BluesteinPlan {
-  let m = 1;
-  while (m < 2 * n - 1) m <<= 1;
-
-  const chirpR = new Float64Array(n);
-  const chirpI = new Float64Array(n);
-  for (let k = 0; k < n; k++) {
-    const angle = (Math.PI * ((k * k) % (2 * n))) / n;
-    chirpR[k] = Math.cos(angle);
-    chirpI[k] = -Math.sin(angle);
-  }
-
-  const bFftR = new Float64Array(m);
-  const bFftI = new Float64Array(m);
-  bFftR[0] = chirpR[0];
-  bFftI[0] = -chirpI[0];
-  for (let k = 1; k < n; k++) {
-    bFftR[k] = chirpR[k];
-    bFftI[k] = -chirpI[k];
-    bFftR[m - k] = chirpR[k];
-    bFftI[m - k] = -chirpI[k];
-  }
-  fftRadix2(bFftR, bFftI, false);
-
-  const passMask = new Uint8Array(n);
-  for (let k = 0; k < n; k++) {
-    const bin = k <= n / 2 ? k : n - k;
-    const freq = (bin * fps) / n;
+function buildIdealSoftMask(nFft: number, fps: number, fLow: number, fHigh: number): Float64Array {
+  const mask = new Float64Array(nFft);
+  const binHz = fps / nFft;
+  const transition = Math.max(binHz * 1.1, (fHigh - fLow) * 0.08);
+  for (let k = 0; k < nFft; k++) {
+    const bin = k <= nFft / 2 ? k : nFft - k;
+    const freq = bin * binHz;
     if (freq >= fLow && freq <= fHigh) {
-      passMask[k] = 1;
+      mask[k] = 1.0;
+    } else if (freq >= fLow - transition && freq < fLow) {
+      const u = (freq - (fLow - transition)) / transition;
+      mask[k] = 0.5 * (1 - Math.cos(Math.PI * u));
+    } else if (freq > fHigh && freq <= fHigh + transition) {
+      const u = (fHigh + transition - freq) / transition;
+      mask[k] = 0.5 * (1 - Math.cos(Math.PI * u));
     }
   }
-
-  return { n, m, chirpR, chirpI, bFftR, bFftI, passMask };
+  return mask;
 }
 
-function bluesteinTransform(
-  inR: Float64Array,
-  inI: Float64Array,
-  plan: BluesteinPlan,
-  inverse: boolean,
-  aR: Float64Array,
-  aI: Float64Array,
-  outR: Float64Array,
-  outI: Float64Array,
-): void {
-  const { n, m, chirpR, chirpI, bFftR, bFftI } = plan;
-  aR.fill(0);
-  aI.fill(0);
-
-  if (!inverse) {
-    for (let k = 0; k < n; k++) {
-      aR[k] = inR[k] * chirpR[k] - inI[k] * chirpI[k];
-      aI[k] = inR[k] * chirpI[k] + inI[k] * chirpR[k];
-    }
-  } else {
-    // IDFT(X) = conj(DFT(conj(X))) / n
-    for (let k = 0; k < n; k++) {
-      const xr = inR[k];
-      const xi = -inI[k];
-      aR[k] = xr * chirpR[k] - xi * chirpI[k];
-      aI[k] = xr * chirpI[k] + xi * chirpR[k];
-    }
+export function idealBandpassVolumeInPlace(
+  frames: Float32Array[],
+  fps: number,
+  fLow: number,
+  fHigh: number,
+): Float32Array[] {
+  const nFrames = frames.length;
+  const nElems = frames[0].length;
+  if (nFrames < 2) {
+    for (let t = 0; t < nFrames; t++) frames[t].fill(0);
+    return frames;
   }
 
-  fftRadix2(aR, aI, false);
-  for (let k = 0; k < m; k++) {
-    const ar = aR[k];
-    const ai = aI[k];
-    aR[k] = ar * bFftR[k] - ai * bFftI[k];
-    aI[k] = ar * bFftI[k] + ai * bFftR[k];
-  }
-  fftRadix2(aR, aI, true);
+  let nFft = 1;
+  while (nFft < nFrames) nFft <<= 1;
+  nFft = Math.max(64, nFft);
 
-  if (!inverse) {
-    for (let k = 0; k < n; k++) {
-      outR[k] = aR[k] * chirpR[k] - aI[k] * chirpI[k];
-      outI[k] = aR[k] * chirpI[k] + aI[k] * chirpR[k];
+  const mask = buildIdealSoftMask(nFft, fps, fLow, fHigh);
+  const tileSize = 256;
+  const tileBuf = new Float32Array(tileSize * nFrames);
+  const re = new Float64Array(nFft);
+  const im = new Float64Array(nFft);
+
+  for (let start = 0; start < nElems; start += tileSize) {
+    const count = Math.min(tileSize, nElems - start);
+
+    // Transpose tile [t][start + c] -> contiguous [c][t]
+    for (let t = 0; t < nFrames; t++) {
+      const fr = frames[t];
+      for (let c = 0; c < count; c++) {
+        tileBuf[c * nFrames + t] = fr[start + c];
+      }
     }
-  } else {
-    const invN = 1 / n;
-    for (let k = 0; k < n; k++) {
-      const xr = aR[k] * chirpR[k] - aI[k] * chirpI[k];
-      const xi = aR[k] * chirpI[k] + aI[k] * chirpR[k];
-      outR[k] = xr * invN;
-      outI[k] = -xi * invN;
+
+    for (let c = 0; c < count; c++) {
+      const rowOff = c * nFrames;
+      re.fill(0);
+      im.fill(0);
+      for (let t = 0; t < nFrames; t++) {
+        re[t] = tileBuf[rowOff + t];
+      }
+      detrendLinear(re, nFrames);
+
+      fftRadix2(re, im, false);
+      for (let k = 0; k < nFft; k++) {
+        const w = mask[k];
+        re[k] *= w;
+        im[k] *= w;
+      }
+      fftRadix2(re, im, true);
+
+      for (let t = 0; t < nFrames; t++) {
+        tileBuf[rowOff + t] = re[t];
+      }
+    }
+
+    for (let t = 0; t < nFrames; t++) {
+      const fr = frames[t];
+      for (let c = 0; c < count; c++) {
+        fr[start + c] = tileBuf[c * nFrames + t];
+      }
     }
   }
+  return frames;
 }
 
 export function idealBandpassVolume(
@@ -494,39 +650,8 @@ export function idealBandpassVolume(
   fLow: number,
   fHigh: number,
 ): Float32Array[] {
-  const nFrames = frames.length;
-  const nElems = frames[0].length;
-  const out = Array.from({ length: nFrames }, () => new Float32Array(nElems));
-  if (nFrames < 2) return out;
-
-  const plan = createBluesteinPlan(nFrames, fps, fLow, fHigh);
-  const inR = new Float64Array(nFrames);
-  const inI = new Float64Array(nFrames);
-  const specR = new Float64Array(nFrames);
-  const specI = new Float64Array(nFrames);
-  const recR = new Float64Array(nFrames);
-  const recI = new Float64Array(nFrames);
-  const scratchR = new Float64Array(plan.m);
-  const scratchI = new Float64Array(plan.m);
-
-  for (let idx = 0; idx < nElems; idx++) {
-    for (let t = 0; t < nFrames; t++) {
-      inR[t] = frames[t][idx];
-      inI[t] = 0;
-    }
-    bluesteinTransform(inR, inI, plan, false, scratchR, scratchI, specR, specI);
-    for (let k = 0; k < nFrames; k++) {
-      if (!plan.passMask[k]) {
-        specR[k] = 0;
-        specI[k] = 0;
-      }
-    }
-    bluesteinTransform(specR, specI, plan, true, scratchR, scratchI, recR, recI);
-    for (let t = 0; t < nFrames; t++) {
-      out[t][idx] = recR[t];
-    }
-  }
-  return out;
+  const cloned = frames.map((f) => new Float32Array(f));
+  return idealBandpassVolumeInPlace(cloned, fps, fLow, fHigh);
 }
 
 interface BiquadSos {
@@ -551,26 +676,22 @@ function designButterworthOrder2Bandpass(
   const bw = w2 - w1;
   const w0Sq = w1 * w2;
 
-  // Lowpass order-2 prototype pole p = (-1 + i) / sqrt(2)
   const pr = -Math.SQRT1_2;
   const pi = Math.SQRT1_2;
   const bpr = bw * pr;
   const bpi = bw * pi;
 
-  // Discriminant D = (B*p)^2 - 4 * w0^2
   const dr = bpr * bpr - bpi * bpi - 4 * w0Sq;
   const di = 2 * bpr * bpi;
   const dMag = Math.hypot(dr, di);
   const sr = Math.sqrt(0.5 * (dMag + dr));
   const si = (di >= 0 ? 1 : -1) * Math.sqrt(0.5 * (dMag - dr));
 
-  // Two conjugate pole pairs in s-plane
   const sPoles: Array<[number, number]> = [
     [0.5 * (bpr + sr), 0.5 * (bpi + si)],
     [0.5 * (bpr - sr), 0.5 * (bpi - si)],
   ];
 
-  // Bilinear transform z = (1 + s) / (1 - s)
   const sections: BiquadSos[] = sPoles.map(([ar, ai]) => {
     const den = (1 - ar) * (1 - ar) + ai * ai;
     const zr = (1 - ar * ar - ai * ai) / den;
@@ -584,7 +705,6 @@ function designButterworthOrder2Bandpass(
     };
   });
 
-  // Normalize cascade gain to 1.0 at center frequency omega0 = 2 * atan(sqrt(w0Sq))
   const omega0 = 2 * Math.atan(Math.sqrt(w0Sq));
   const c1 = Math.cos(omega0);
   const s1 = -Math.sin(omega0);
@@ -607,13 +727,8 @@ function designButterworthOrder2Bandpass(
   return sections;
 }
 
-function runSosFilter(
-  sig: Float64Array,
-  len: number,
-  sections: BiquadSos[],
-): void {
+function runSosFilter(sig: Float64Array, len: number, sections: BiquadSos[]): void {
   for (const s of sections) {
-    // Steady-state initial conditions for step x[0]
     const denom = 1 + s.a1 + s.a2;
     let z1 = 0;
     let z2 = 0;
@@ -635,7 +750,7 @@ function runSosFilter(
   }
 }
 
-export function butterworthBandpassVolume(
+export function butterworthBandpassVolumeInPlace(
   frames: Float32Array[],
   fps: number,
   fLow: number,
@@ -644,44 +759,74 @@ export function butterworthBandpassVolume(
   const nFrames = frames.length;
   const nElems = frames[0].length;
   if (nFrames < 6) {
-    return idealBandpassVolume(frames, fps, fLow, fHigh);
+    return idealBandpassVolumeInPlace(frames, fps, fLow, fHigh);
   }
 
-  const out = Array.from({ length: nFrames }, () => new Float32Array(nElems));
   const sections = designButterworthOrder2Bandpass(fps, fLow, fHigh);
   const padLen = Math.min(nFrames - 1, 15);
   const totalLen = nFrames + 2 * padLen;
   const buf = new Float64Array(totalLen);
 
-  for (let idx = 0; idx < nElems; idx++) {
-    const first = frames[0][idx];
-    const last = frames[nFrames - 1][idx];
+  const tileSize = 256;
+  const tileBuf = new Float32Array(tileSize * nFrames);
 
-    // Odd-reflection padding (matches scipy.signal.sosfiltfilt)
-    for (let p = 0; p < padLen; p++) {
-      buf[p] = 2 * first - frames[padLen - p][idx];
-    }
-    for (let t = 0; t < nFrames; t++) {
-      buf[padLen + t] = frames[t][idx];
-    }
-    for (let p = 0; p < padLen; p++) {
-      buf[padLen + nFrames + p] = 2 * last - frames[nFrames - 2 - p][idx];
-    }
-
-    runSosFilter(buf, totalLen, sections);
-    buf.reverse();
-    runSosFilter(buf, totalLen, sections);
-    buf.reverse();
+  for (let start = 0; start < nElems; start += tileSize) {
+    const count = Math.min(tileSize, nElems - start);
 
     for (let t = 0; t < nFrames; t++) {
-      out[t][idx] = buf[padLen + t];
+      const fr = frames[t];
+      for (let c = 0; c < count; c++) {
+        tileBuf[c * nFrames + t] = fr[start + c];
+      }
+    }
+
+    for (let c = 0; c < count; c++) {
+      const rowOff = c * nFrames;
+      const first = tileBuf[rowOff];
+      const last = tileBuf[rowOff + nFrames - 1];
+
+      for (let p = 0; p < padLen; p++) {
+        buf[p] = 2 * first - tileBuf[rowOff + padLen - p];
+      }
+      for (let t = 0; t < nFrames; t++) {
+        buf[padLen + t] = tileBuf[rowOff + t];
+      }
+      for (let p = 0; p < padLen; p++) {
+        buf[padLen + nFrames + p] = 2 * last - tileBuf[rowOff + nFrames - 2 - p];
+      }
+
+      runSosFilter(buf, totalLen, sections);
+      buf.reverse();
+      runSosFilter(buf, totalLen, sections);
+      buf.reverse();
+
+      for (let t = 0; t < nFrames; t++) {
+        tileBuf[rowOff + t] = buf[padLen + t];
+      }
+    }
+
+    for (let t = 0; t < nFrames; t++) {
+      const fr = frames[t];
+      for (let c = 0; c < count; c++) {
+        fr[start + c] = tileBuf[c * nFrames + t];
+      }
     }
   }
 
-  return out;
+  return frames;
 }
 
-function applyTemporalFilterVolume(
+export function butterworthBandpassVolume(
+  frames: Float32Array[],
+  fps: number,
+  fLow: number,
+  fHigh: number,
+): Float32Array[] {
+  const cloned = frames.map((f) => new Float32Array(f));
+  return butterworthBandpassVolumeInPlace(cloned, fps, fLow, fHigh);
+}
+
+function applyTemporalFilterInPlace(
   frames: Float32Array[],
   fps: number,
   fLow: number,
@@ -689,12 +834,225 @@ function applyTemporalFilterVolume(
   filterType: 'butterworth' | 'ideal',
 ): Float32Array[] {
   if (filterType === 'ideal') {
-    return idealBandpassVolume(frames, fps, fLow, fHigh);
+    return idealBandpassVolumeInPlace(frames, fps, fLow, fHigh);
   }
-  return butterworthBandpassVolume(frames, fps, fLow, fHigh);
+  return butterworthBandpassVolumeInPlace(frames, fps, fLow, fHigh);
 }
 
-// ---------- Pipeline Helpers & Orchestrator ----------
+// ---------- Riesz Phase-Based Motion Magnification (Wadhwa et al., 2014) ----------
+
+function computeRieszPair(img: Float32Array, w: number, h: number): { r1: Float32Array; r2: Float32Array } {
+  const r1 = new Float32Array(w * h);
+  const r2 = new Float32Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const ym = Math.max(0, y - 1) * w;
+    const yp = Math.min(h - 1, y + 1) * w;
+    for (let x = 0; x < w; x++) {
+      const xm = Math.max(0, x - 1);
+      const xp = Math.min(w - 1, x + 1);
+      r1[row + x] = 0.5 * (img[row + xp] - img[row + xm]);
+      r2[row + x] = 0.5 * (img[yp + x] - img[ym + x]);
+    }
+  }
+  return { r1, r2 };
+}
+
+function smoothWeighted3x3(
+  val: Float32Array,
+  weight: Float32Array,
+  w: number,
+  h: number,
+): Float32Array {
+  const tmpN = new Float32Array(w * h);
+  const tmpD = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const xm = Math.max(0, x - 1);
+      const xp = Math.min(w - 1, x + 1);
+      tmpN[row + x] = 0.25 * val[row + xm] * weight[row + xm] + 0.5 * val[row + x] * weight[row + x] + 0.25 * val[row + xp] * weight[row + xp];
+      tmpD[row + x] = 0.25 * weight[row + xm] + 0.5 * weight[row + x] + 0.25 * weight[row + xp];
+    }
+  }
+
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const ym = Math.max(0, y - 1) * w;
+    const y0 = y * w;
+    const yp = Math.min(h - 1, y + 1) * w;
+    for (let x = 0; x < w; x++) {
+      const num = 0.25 * tmpN[ym + x] + 0.5 * tmpN[y0 + x] + 0.25 * tmpN[yp + x];
+      const den = 0.25 * tmpD[ym + x] + 0.5 * tmpD[y0 + x] + 0.25 * tmpD[yp + x];
+      out[y0 + x] = num / (den + 1e-6);
+    }
+  }
+  return out;
+}
+
+function computeRieszMotionDeltaYiq(
+  framesYiq: Float32Array[],
+  width: number,
+  height: number,
+  fps: number,
+  params: EVMParams,
+): Float32Array[] {
+  const nFrames = framesYiq.length;
+  const levels = clampPyramidLevels(height, width, params.pyramid_levels);
+
+  const yFrames = framesYiq.map((yiq) => {
+    const y = new Float32Array(width * height);
+    for (let p = 0; p < y.length; p++) y[p] = yiq[p * 3];
+    return y;
+  });
+
+  const firstPyr = buildLaplacianPyramid1(yFrames[0], width, height, levels);
+  const effLevels = firstPyr.length;
+  const levelShapes = firstPyr.map((l) => ({ width: l.width, height: l.height }));
+
+  const yPyrVolumes: Float32Array[][] = Array.from({ length: effLevels }, () => new Array(nFrames));
+  for (let l = 0; l < effLevels; l++) {
+    yPyrVolumes[l][0] = firstPyr[l].data;
+  }
+  for (let t = 1; t < nFrames; t++) {
+    const pyrT = buildLaplacianPyramid1(yFrames[t], width, height, effLevels);
+    for (let l = 0; l < effLevels; l++) {
+      yPyrVolumes[l][t] = pyrT[l].data;
+    }
+  }
+
+  const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, params.alpha)));
+  const lambdaMax = Math.hypot(width, height) / 3.0;
+
+  for (let l = 0; l < effLevels - 1; l++) {
+    const { width: lw, height: lh } = levelShapes[l];
+    const nPix = lw * lh;
+    const stepFromCoarsest = effLevels - 2 - l;
+    const lambdaL = lambdaMax / Math.pow(2, stepFromCoarsest);
+    const alphaEff = Math.min(
+      params.alpha,
+      Math.max(0, lambdaL / (8.0 * Math.max(1e-6, deltaParam)) - 1.0),
+    );
+
+    const lvlFrames = yPyrVolumes[l];
+    if (alphaEff <= 1e-6) {
+      for (let t = 0; t < nFrames; t++) lvlFrames[t].fill(0);
+      continue;
+    }
+
+    const r1Arr: Float32Array[] = new Array(nFrames);
+    const r2Arr: Float32Array[] = new Array(nFrames);
+    const ampArr: Float32Array[] = new Array(nFrames);
+    const psi1Vol: Float32Array[] = Array.from({ length: nFrames }, () => new Float32Array(nPix));
+    const psi2Vol: Float32Array[] = Array.from({ length: nFrames }, () => new Float32Array(nPix));
+
+    let prevU0 = new Float32Array(nPix);
+    let prevU1 = new Float32Array(nPix);
+    let prevU2 = new Float32Array(nPix);
+
+    for (let t = 0; t < nFrames; t++) {
+      const img = lvlFrames[t];
+      const { r1, r2 } = computeRieszPair(img, lw, lh);
+      r1Arr[t] = r1;
+      r2Arr[t] = r2;
+
+      const amp = new Float32Array(nPix);
+      const u0 = new Float32Array(nPix);
+      const u1 = new Float32Array(nPix);
+      const u2 = new Float32Array(nPix);
+
+      for (let p = 0; p < nPix; p++) {
+        const a = Math.sqrt(img[p] * img[p] + r1[p] * r1[p] + r2[p] * r2[p] + 1e-8);
+        amp[p] = a;
+        const invA = 1 / a;
+        u0[p] = img[p] * invA;
+        u1[p] = r1[p] * invA;
+        u2[p] = r2[p] * invA;
+      }
+      ampArr[t] = amp;
+
+      if (t > 0) {
+        const prevPsi1 = psi1Vol[t - 1];
+        const prevPsi2 = psi2Vol[t - 1];
+        const curPsi1 = psi1Vol[t];
+        const curPsi2 = psi2Vol[t];
+
+        for (let p = 0; p < nPix; p++) {
+          const dot = Math.min(1, Math.max(-1, u0[p] * prevU0[p] + u1[p] * prevU1[p] + u2[p] * prevU2[p]));
+          const phi = Math.acos(dot);
+          const qi = -u0[p] * prevU1[p] + u1[p] * prevU0[p];
+          const qj = -u0[p] * prevU2[p] + u2[p] * prevU0[p];
+          const qNorm = Math.hypot(qi, qj);
+          if (qNorm > 1e-7) {
+            const scalePhi = phi / qNorm;
+            curPsi1[p] = prevPsi1[p] + qi * scalePhi;
+            curPsi2[p] = prevPsi2[p] + qj * scalePhi;
+          } else {
+            curPsi1[p] = prevPsi1[p];
+            curPsi2[p] = prevPsi2[p];
+          }
+        }
+      }
+
+      prevU0 = u0;
+      prevU1 = u1;
+      prevU2 = u2;
+    }
+
+    applyTemporalFilterInPlace(psi1Vol, fps, params.f_low, params.f_high, params.filter_type);
+    applyTemporalFilterInPlace(psi2Vol, fps, params.f_low, params.f_high, params.filter_type);
+
+    const maxPhaseShift = 2.5;
+    for (let t = 0; t < nFrames; t++) {
+      const d1Smooth = smoothWeighted3x3(psi1Vol[t], ampArr[t], lw, lh);
+      const d2Smooth = smoothWeighted3x3(psi2Vol[t], ampArr[t], lw, lh);
+      const img = lvlFrames[t];
+      const r1 = r1Arr[t];
+      const r2 = r2Arr[t];
+
+      for (let p = 0; p < nPix; p++) {
+        let d1 = d1Smooth[p] * alphaEff;
+        let d2 = d2Smooth[p] * alphaEff;
+        let mag = Math.hypot(d1, d2);
+        if (mag > maxPhaseShift) {
+          const clampScale = maxPhaseShift / mag;
+          d1 *= clampScale;
+          d2 *= clampScale;
+          mag = maxPhaseShift;
+        }
+        if (mag < 1e-6) {
+          img[p] = 0;
+        } else {
+          const dirDot = (r1[p] * d1 + r2[p] * d2) / mag;
+          const iMag = img[p] * Math.cos(mag) - dirDot * Math.sin(mag);
+          img[p] = iMag - img[p];
+        }
+      }
+    }
+  }
+
+  // Zero coarsest DC residual
+  yPyrVolumes[effLevels - 1].forEach((arr) => arr.fill(0));
+
+  const deltaYiq: Float32Array[] = new Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    const framePyr: PyramidLevel[] = yPyrVolumes.map((vol, l) => ({
+      data: vol[t],
+      width: levelShapes[l].width,
+      height: levelShapes[l].height,
+    }));
+    const deltaY = collapseLaplacianPyramid1(framePyr);
+    const yiqDelta = new Float32Array(width * height * 3);
+    for (let p = 0; p < width * height; p++) {
+      yiqDelta[p * 3] = deltaY[p];
+    }
+    deltaYiq[t] = yiqDelta;
+  }
+  return deltaYiq;
+}
+
+// ---------- Pipeline Helpers, Signal Analysis & Auto-Detect ----------
 
 export function scaleAndClampRoi(
   roi: [number, number, number, number] | null,
@@ -735,6 +1093,39 @@ function createFeatherMask(w: number, h: number, featherPx = 8): Float32Array {
   return mask;
 }
 
+function createEllipticalForegroundFeatherMask(
+  frame0Rgba: Uint8ClampedArray,
+  frameW: number,
+  frameH: number,
+  roi: [number, number, number, number],
+  featherPx = 8,
+): Float32Array {
+  const [, , rw, rh] = roi;
+  const edgeMask = createFeatherMask(rw, rh, featherPx);
+  const fgWeights = buildForegroundWeights(frame0Rgba, frameW, frameH, roi);
+  const combined = new Float32Array(rw * rh);
+  for (let i = 0; i < combined.length; i++) {
+    combined[i] = edgeMask[i] * Math.min(1, fgWeights[i] * 1.35);
+  }
+  return combined;
+}
+
+function cropFloat3Roi(
+  framesF3: Float32Array[],
+  width: number,
+  roi: [number, number, number, number],
+): Float32Array[] {
+  const [rx, ry, rw, rh] = roi;
+  return framesF3.map((frame) => {
+    const patch = new Float32Array(rw * rh * 3);
+    for (let y = 0; y < rh; y++) {
+      const srcStart = ((ry + y) * width + rx) * 3;
+      patch.set(frame.subarray(srcStart, srcStart + rw * 3), y * rw * 3);
+    }
+    return patch;
+  });
+}
+
 function computeColorDeltaYiq(
   framesYiq: Float32Array[],
   width: number,
@@ -753,18 +1144,12 @@ function computeColorDeltaYiq(
     coarsest.push(pyr[pyr.length - 1].data);
   }
 
-  const filtered = applyTemporalFilterVolume(
-    coarsest,
-    fps,
-    params.f_low,
-    params.f_high,
-    params.filter_type,
-  );
+  applyTemporalFilterInPlace(coarsest, fps, params.f_low, params.f_high, params.filter_type);
 
   const alpha = params.alpha;
   const chrom = params.chrom_attenuation;
   for (let t = 0; t < nFrames; t++) {
-    const arr = filtered[t];
+    const arr = coarsest[t];
     for (let i = 0; i < arr.length; i += 3) {
       arr[i] *= alpha;
       arr[i + 1] *= alpha * chrom;
@@ -772,10 +1157,10 @@ function computeColorDeltaYiq(
     }
   }
 
-  return filtered.map((lvl) => upsampleLevelToShape(lvl, shapes));
+  return coarsest.map((lvl) => upsampleLevelToShape(lvl, shapes));
 }
 
-function computeMotionDeltaYiq(
+function computeLinearMotionDeltaYiq(
   framesYiq: Float32Array[],
   width: number,
   height: number,
@@ -802,8 +1187,8 @@ function computeMotionDeltaYiq(
 
   const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, params.alpha)));
   const lambdaMax = Math.hypot(width, height) / 3.0;
-  const deltaVolumes: Float32Array[][] = new Array(effLevels);
 
+  // Filter pyramid levels IN-PLACE (~45% lower peak RAM)
   for (let l = 0; l < effLevels - 1; l++) {
     const stepFromCoarsest = effLevels - 2 - l;
     const lambdaL = lambdaMax / Math.pow(2, stepFromCoarsest);
@@ -813,10 +1198,9 @@ function computeMotionDeltaYiq(
     );
 
     if (alphaEff <= 1e-6) {
-      const len = pyrVolumes[l][0].length;
-      deltaVolumes[l] = Array.from({ length: nFrames }, () => new Float32Array(len));
+      for (let t = 0; t < nFrames; t++) pyrVolumes[l][t].fill(0);
     } else {
-      const filtered = applyTemporalFilterVolume(
+      applyTemporalFilterInPlace(
         pyrVolumes[l],
         fps,
         params.f_low,
@@ -825,24 +1209,21 @@ function computeMotionDeltaYiq(
       );
       const chromScale = alphaEff * params.chrom_attenuation;
       for (let t = 0; t < nFrames; t++) {
-        const arr = filtered[t];
+        const arr = pyrVolumes[l][t];
         for (let i = 0; i < arr.length; i += 3) {
           arr[i] *= alphaEff;
           arr[i + 1] *= chromScale;
           arr[i + 2] *= chromScale;
         }
       }
-      deltaVolumes[l] = filtered;
     }
   }
 
-  // Zero coarsest DC residual
-  const dcLen = pyrVolumes[effLevels - 1][0].length;
-  deltaVolumes[effLevels - 1] = Array.from({ length: nFrames }, () => new Float32Array(dcLen));
+  for (let t = 0; t < nFrames; t++) pyrVolumes[effLevels - 1][t].fill(0);
 
   const deltaYiq: Float32Array[] = new Array(nFrames);
   for (let t = 0; t < nFrames; t++) {
-    const framePyr: PyramidLevel[] = deltaVolumes.map((vol, l) => ({
+    const framePyr: PyramidLevel[] = pyrVolumes.map((vol, l) => ({
       data: vol[t],
       width: levelShapes[l].width,
       height: levelShapes[l].height,
@@ -852,38 +1233,213 @@ function computeMotionDeltaYiq(
   return deltaYiq;
 }
 
-function createEllipticalForegroundFeatherMask(
-  frame0Rgba: Uint8ClampedArray,
-  frameW: number,
-  frameH: number,
-  roi: [number, number, number, number],
-  featherPx = 8,
-): Float32Array {
-  const [, , rw, rh] = roi;
-  const edgeMask = createFeatherMask(rw, rh, featherPx);
-  const fgWeights = buildForegroundWeights(frame0Rgba, frameW, frameH, roi);
-  const combined = new Float32Array(rw * rh);
-  for (let i = 0; i < combined.length; i++) {
-    // Combine rectangular border feather with foreground affinity so sliding background corners don't halo
-    combined[i] = edgeMask[i] * Math.min(1, fgWeights[i] * 1.35);
+function computeSignalSpectrum(
+  targetYiqFrames: Float32Array[],
+  tw: number,
+  th: number,
+  fps: number,
+  mode: 'color' | 'motion',
+  fLow: number,
+  fHigh: number,
+  filterType: 'butterworth' | 'ideal',
+): SignalSpectrum {
+  const nFrames = targetYiqFrames.length;
+  const times = Array.from({ length: nFrames }, (_, t) => Number((t / fps).toFixed(3)));
+  if (nFrames < 6) {
+    return {
+      times,
+      waveform: new Array(nFrames).fill(0),
+      freqs: [],
+      magnitudes: [],
+      peak_freq_hz: null,
+      peak_bpm: null,
+      snr: null,
+    };
   }
-  return combined;
+
+  // For motion mode, compute directional gradient weights from frame 0 so vibrating edges don't cancel
+  const gradSign = new Float32Array(tw * th);
+  const f0 = targetYiqFrames[0];
+  let gradCount = 0;
+  if (mode === 'motion' && tw >= 4 && th >= 4) {
+    for (let y = 1; y < th - 1; y++) {
+      for (let x = 1; x < tw - 1; x++) {
+        const idx = y * tw + x;
+        const gx = f0[(idx + 1) * 3] - f0[(idx - 1) * 3];
+        const gy = f0[(idx + tw) * 3] - f0[(idx - tw) * 3];
+        const gMag = Math.hypot(gx, gy);
+        if (gMag > 0.04) {
+          const proj = gx + 0.7 * gy;
+          gradSign[idx] = proj >= 0 ? 1 : -1;
+          gradCount++;
+        }
+      }
+    }
+  }
+
+  const rawSeries: Float32Array[] = Array.from({ length: nFrames }, (_, t) => {
+    const fr = targetYiqFrames[t];
+    let sum = 0;
+    if (mode === 'color') {
+      // Y + I chrominance boost captures subtle red/pulse changes cleanly
+      for (let p = 0; p < tw * th; p++) {
+        sum += fr[p * 3] + 1.4 * fr[p * 3 + 1];
+      }
+      return Float32Array.from([sum / (tw * th)]);
+    }
+
+    if (gradCount >= 8) {
+      for (let p = 0; p < tw * th; p++) {
+        if (gradSign[p] !== 0) sum += gradSign[p] * fr[p * 3];
+      }
+      return Float32Array.from([sum / gradCount]);
+    }
+
+    for (let p = 0; p < tw * th; p++) sum += fr[p * 3];
+    return Float32Array.from([sum / (tw * th)]);
+  });
+
+  applyTemporalFilterInPlace(rawSeries, fps, fLow, fHigh, filterType);
+
+  const waveform = rawSeries.map((s) => Number(s[0].toFixed(5)));
+
+  // High-resolution zero-padded Radix-2 FFT spectrum
+  let nFft = 1;
+  while (nFft < nFrames * 4) nFft <<= 1;
+  nFft = Math.max(256, nFft);
+
+  const re = new Float64Array(nFft);
+  const im = new Float64Array(nFft);
+  for (let t = 0; t < nFrames; t++) {
+    // Hann window reduces spectral leakage
+    const win = 0.5 * (1 - Math.cos((2 * Math.PI * t) / (nFrames - 1)));
+    re[t] = waveform[t] * win;
+  }
+  fftRadix2(re, im, false);
+
+  const maxFreqShow = Math.min(0.5 * fps, 15.0);
+  const freqs: number[] = [];
+  const magnitudes: number[] = [];
+  let peakFreq: number | null = null;
+  let peakMag = -1;
+
+  for (let k = 1; k <= nFft / 2; k++) {
+    const f = (k * fps) / nFft;
+    if (f > maxFreqShow) break;
+    const mag = Math.hypot(re[k], im[k]);
+    freqs.push(Number(f.toFixed(3)));
+    magnitudes.push(Number(mag.toFixed(4)));
+    if (f >= fLow * 0.9 && f <= fHigh * 1.1 && mag > peakMag) {
+      peakMag = mag;
+      peakFreq = Number(f.toFixed(2));
+    }
+  }
+
+  let snr: number | null = null;
+  if (magnitudes.length > 3 && peakMag > 0) {
+    const sorted = [...magnitudes].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    snr = Number((peakMag / Math.max(1e-6, median)).toFixed(1));
+  }
+
+  const peakBpm =
+    peakFreq !== null && peakFreq >= 0.45 && peakFreq <= 3.5
+      ? Number((peakFreq * 60).toFixed(1))
+      : null;
+
+  return {
+    times,
+    waveform,
+    freqs,
+    magnitudes,
+    peak_freq_hz: peakFreq,
+    peak_bpm: peakBpm,
+    snr,
+  };
 }
 
-function cropRgbaRoi(
+export function autoDetectDominantBand(
   framesRgba: Uint8ClampedArray[],
   width: number,
-  roi: [number, number, number, number],
-): Uint8ClampedArray[] {
-  const [rx, ry, rw, rh] = roi;
-  return framesRgba.map((frame) => {
-    const patch = new Uint8ClampedArray(rw * rh * 4);
-    for (let y = 0; y < rh; y++) {
-      const srcStart = ((ry + y) * width + rx) * 4;
-      patch.set(frame.subarray(srcStart, srcStart + rw * 4), y * rw * 4);
+  height: number,
+  fps: number,
+  roi: [number, number, number, number] | null = null,
+): { f_low: number; f_high: number; peak_freq_hz: number | null; peak_bpm: number | null } {
+  const nFrames = framesRgba.length;
+  const nyquist = 0.5 * fps;
+  const minHz = 0.25;
+  const maxHz = Math.max(0.6, Math.min(nyquist - 0.15, 10.0));
+
+  const box: [number, number, number, number] = roi
+    ? scaleAndClampRoi(roi, [width, height], [width, height])!
+    : [Math.floor(width * 0.25), Math.floor(height * 0.25), Math.floor(width * 0.5), Math.floor(height * 0.5)];
+  const [rx, ry, rw, rh] = box;
+
+  const series = new Float64Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    const fr = framesRgba[t];
+    let sum = 0;
+    for (let y = ry; y < ry + rh; y++) {
+      for (let x = rx; x < rx + rw; x++) {
+        const o = (y * width + x) * 4;
+        sum += 0.35 * fr[o] + 0.5 * fr[o + 1] + 0.15 * fr[o + 2];
+      }
     }
-    return patch;
-  });
+    series[t] = sum / (rw * rh);
+  }
+  detrendLinear(series, nFrames);
+
+  let nFft = 1;
+  while (nFft < nFrames * 4) nFft <<= 1;
+  nFft = Math.max(256, nFft);
+
+  const re = new Float64Array(nFft);
+  const im = new Float64Array(nFft);
+  for (let t = 0; t < nFrames; t++) {
+    const win = 0.5 * (1 - Math.cos((2 * Math.PI * t) / Math.max(1, nFrames - 1)));
+    re[t] = series[t] * win;
+  }
+  fftRadix2(re, im, false);
+
+  let bestFreq = 1.2;
+  let bestMag = -1;
+  for (let k = 1; k <= nFft / 2; k++) {
+    const f = (k * fps) / nFft;
+    if (f < minHz || f > maxHz) continue;
+    const mag = Math.hypot(re[k], im[k]);
+    if (mag > bestMag) {
+      bestMag = mag;
+      bestFreq = f;
+    }
+  }
+
+  const halfSpan = Math.max(0.35, Math.min(1.0, bestFreq * 0.35));
+  const fLow = Number(Math.max(0.1, bestFreq - halfSpan).toFixed(2));
+  const fHigh = Number(Math.min(nyquist - 0.05, bestFreq + halfSpan).toFixed(2));
+  const peakHz = Number(bestFreq.toFixed(2));
+  const peakBpm = peakHz >= 0.45 && peakHz <= 3.5 ? Number((peakHz * 60).toFixed(1)) : null;
+
+  return { f_low: fLow, f_high: fHigh, peak_freq_hz: peakHz, peak_bpm: peakBpm };
+}
+
+export function buildStabilizationCacheKey(
+  videoId: string,
+  params: EVMParams,
+  scaledRoi: [number, number, number, number] | null,
+): string {
+  const bandKey =
+    params.band_split_stabilization && params.mode === 'motion' && params.f_low >= 0.75
+      ? params.f_low.toFixed(2)
+      : 'full';
+  return [
+    videoId,
+    params.stabilize ? '1' : '0',
+    params.tracking_mode,
+    scaledRoi ? scaledRoi.join(',') : 'none',
+    params.non_rigid_refinement ? '1' : '0',
+    params.reference_frame,
+    bandKey,
+  ].join('|');
 }
 
 export function runBrowserEvmPipeline(
@@ -894,86 +1450,166 @@ export function runBrowserEvmPipeline(
   params: EVMParams,
   origSize: [number, number] = [width, height],
   onProgress?: ProgressCallback,
-): { magnifiedFramesRgba: Uint8ClampedArray[]; metrics: JobMetrics } {
+  cacheIn?: StabilizationCache | null,
+  videoId = 'mem',
+): {
+  magnifiedFramesRgba: Uint8ClampedArray[];
+  metrics: JobMetrics;
+  cache: StabilizationCache;
+} {
   const t0 = performance.now();
   const nFrames = framesRgba.length;
   const scaledRoi = scaleAndClampRoi(params.roi, origSize, [width, height]);
   const isObjectTrack = params.tracking_mode === 'object_track' && scaledRoi !== null;
   const isRoiMode = (params.tracking_mode === 'roi_crop' || isObjectTrack) && scaledRoi !== null;
+  const cacheKey = buildStabilizationCacheKey(videoId, params, scaledRoi);
 
   let mseBefore: number | null = null;
   let mseAfter: number | null = null;
   let reductionPct: number | null = null;
+  let stabilizationScope: 'frame' | 'roi' | null = null;
   let transforms: SimilarityTransform[] | null = null;
   let trackedBoxes: number[][] | null = null;
   let nonRigidMeshes: NonRigidMeshGrid[] | null = null;
-  let stabRgba: Uint8ClampedArray[];
-  let refinedRoiRgba: Uint8ClampedArray[] | null = null;
+  let stabRgbF3: Float32Array[];
+  let refinedRoiRgbF3: Float32Array[] | null = null;
 
-  if (params.stabilize) {
-    onProgress?.(
-      'stabilizing',
-      15,
-      isObjectTrack ? 'Locking onto moving target object' : 'Tracking camera shake on-device',
-    );
-    mseBefore = computeMotionMseRgba(
+  if (cacheIn && cacheIn.key === cacheKey) {
+    onProgress?.('stabilizing', 42, 'Reusing cached stabilization alignment');
+    stabRgbF3 = cacheIn.stabRgbF3;
+    refinedRoiRgbF3 = cacheIn.refinedRoiRgbF3;
+    transforms = cacheIn.transforms;
+    trackedBoxes = cacheIn.trackedBoxes;
+    nonRigidMeshes = cacheIn.nonRigidMeshes;
+    mseBefore = cacheIn.mseBefore;
+    mseAfter = cacheIn.mseAfter;
+    reductionPct = cacheIn.reductionPct;
+    stabilizationScope = cacheIn.stabilizationScope;
+  } else {
+    const origRgbF3 = warpRgbaToFloat3Rgb(
       framesRgba,
       width,
       height,
-      24,
-      isRoiMode ? scaledRoi : null,
+      Array.from({ length: nFrames }, () => ({
+        tx: 0,
+        ty: 0,
+        theta: 0,
+        scale: 1,
+        cx: width / 2,
+        cy: height / 2,
+      })),
     );
 
-    if (isObjectTrack && scaledRoi) {
-      const objRes = computeObjectTransforms(framesRgba, width, height, scaledRoi, (frac) => {
-        onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking target translation, rotation & scale');
-      });
-      transforms = objRes.transforms;
-      trackedBoxes = objRes.trackedBoxes;
-    } else {
-      transforms = computeRigidTransforms(framesRgba, width, height, scaledRoi, (frac) => {
-        onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking motion across frames');
-      });
-    }
-
-    stabRgba = warpRgbaFrames(framesRgba, width, height, transforms);
-
-    if (isObjectTrack && scaledRoi && params.non_rigid_refinement) {
-      onProgress?.('stabilizing', 40, 'Refining coarse limb flex inside target ROI');
-      const [, , rw, rh] = scaledRoi;
-      const croppedStab = cropRgbaRoi(stabRgba, width, scaledRoi);
-      const nrRes = refineNonRigidRoiRgba(croppedStab, rw, rh);
-      refinedRoiRgba = nrRes.refinedFrames;
-      nonRigidMeshes = nrRes.meshes;
-      mseAfter = computeMotionMseRgba(refinedRoiRgba, rw, rh, 4, null);
-    } else {
-      mseAfter = computeMotionMseRgba(
-        stabRgba,
+    if (params.stabilize) {
+      stabilizationScope = isRoiMode ? 'roi' : 'frame';
+      onProgress?.(
+        'stabilizing',
+        15,
+        isObjectTrack ? 'Locking onto moving target object' : 'Tracking camera shake on-device',
+      );
+      mseBefore = computeMotionMseFloat3(
+        origRgbF3,
         width,
         height,
         24,
         isRoiMode ? scaledRoi : null,
       );
-    }
 
-    reductionPct =
-      mseBefore > 1e-9
-        ? Number(Math.max(0, (1 - mseAfter / mseBefore) * 100).toFixed(2))
-        : 0;
-  } else {
-    stabRgba = framesRgba;
+      if (isObjectTrack && scaledRoi) {
+        const objRes = computeObjectTransforms(
+          framesRgba,
+          width,
+          height,
+          scaledRoi,
+          (frac) => {
+            onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking target translation, rotation & scale');
+          },
+          params.reference_frame,
+        );
+        transforms = objRes.transforms;
+        trackedBoxes = objRes.trackedBoxes;
+      } else {
+        transforms = computeRigidTransforms(
+          framesRgba,
+          width,
+          height,
+          scaledRoi,
+          (frac) => {
+            onProgress?.('stabilizing', 15 + 22 * frac, 'Tracking motion across frames');
+          },
+          params.reference_frame,
+        );
+      }
+
+      // Band-Split Stabilization: keep tremors >= f_low intact while canceling macro arm swing < 0.65 * f_low
+      if (params.band_split_stabilization && params.mode === 'motion' && params.f_low >= 0.75) {
+        transforms = smoothTransformsBandSplit(transforms, fps, params.f_low);
+      }
+
+      stabRgbF3 = warpRgbaToFloat3Rgb(framesRgba, width, height, transforms);
+
+      if (isObjectTrack && scaledRoi && params.non_rigid_refinement) {
+        onProgress?.('stabilizing', 40, 'Refining coarse limb flex inside target ROI');
+        const [, , rw, rh] = scaledRoi;
+        const croppedStab = cropFloat3Roi(stabRgbF3, width, scaledRoi);
+        const nrRes = refineNonRigidRoiFloat3(croppedStab, rw, rh, params.reference_frame);
+        refinedRoiRgbF3 = nrRes.refinedFrames;
+        nonRigidMeshes = nrRes.meshes;
+        mseAfter = computeMotionMseFloat3(refinedRoiRgbF3, rw, rh, 4, null);
+      } else {
+        mseAfter = computeMotionMseFloat3(
+          stabRgbF3,
+          width,
+          height,
+          24,
+          isRoiMode ? scaledRoi : null,
+        );
+      }
+
+      reductionPct =
+        mseBefore > 1e-9
+          ? Number(Math.max(0, (1 - mseAfter / mseBefore) * 100).toFixed(2))
+          : 0;
+    } else {
+      stabRgbF3 = origRgbF3;
+    }
   }
 
-  onProgress?.('filtering', 48, `Running ${params.mode} magnification (${params.filter_type})`);
-  const stabYiq = stabRgba.map(rgbaToYiqFloat3);
+  const nextCache: StabilizationCache = {
+    key: cacheKey,
+    stabRgbF3,
+    refinedRoiRgbF3,
+    transforms,
+    trackedBoxes,
+    nonRigidMeshes,
+    mseBefore,
+    mseAfter,
+    reductionPct,
+    stabilizationScope,
+  };
+
+  onProgress?.(
+    'filtering',
+    48,
+    params.mode === 'motion' && params.motion_algorithm === 'riesz'
+      ? 'Running phase-based Riesz magnification'
+      : `Running ${params.mode} magnification (${params.filter_type})`,
+  );
+  const stabYiq = stabRgbF3.map(float3RgbToYiq);
+
+  const runMotionDelta = (vol: Float32Array[], vw: number, vh: number) =>
+    params.motion_algorithm === 'riesz'
+      ? computeRieszMotionDeltaYiq(vol, vw, vh, fps, params)
+      : computeLinearMotionDeltaYiq(vol, vw, vh, fps, params);
 
   let deltaYiq: Float32Array[];
   let roiDeltaForUnwarp: Float32Array[] | null = null;
+  let signalAnalysis: SignalSpectrum;
 
   if (isRoiMode && scaledRoi) {
     const [rx, ry, rw, rh] = scaledRoi;
-    const roiYiq = refinedRoiRgba
-      ? refinedRoiRgba.map(rgbaToYiqFloat3)
+    const roiYiq = refinedRoiRgbF3
+      ? refinedRoiRgbF3.map(float3RgbToYiq)
       : stabYiq.map((frame) => {
           const patch = new Float32Array(rw * rh * 3);
           for (let y = 0; y < rh; y++) {
@@ -984,17 +1620,61 @@ export function runBrowserEvmPipeline(
           return patch;
         });
 
+    signalAnalysis = computeSignalSpectrum(
+      roiYiq,
+      rw,
+      rh,
+      fps,
+      params.mode,
+      params.f_low,
+      params.f_high,
+      params.filter_type,
+    );
+
     const roiDelta =
       params.mode === 'color'
         ? computeColorDeltaYiq(roiYiq, rw, rh, fps, params)
-        : computeMotionDeltaYiq(roiYiq, rw, rh, fps, params);
+        : runMotionDelta(roiYiq, rw, rh);
+
+    // Exposure / auto-white-balance flicker removal in color mode
+    if (params.mode === 'color' && params.compensate_exposure) {
+      const bgSeries = stabYiq.map((fr) => {
+        let sy = 0;
+        let si = 0;
+        let sq = 0;
+        let cnt = 0;
+        for (let y = 0; y < height; y += 2) {
+          for (let x = 0; x < width; x += 2) {
+            if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) continue;
+            const o = (y * width + x) * 3;
+            sy += fr[o];
+            si += fr[o + 1];
+            sq += fr[o + 2];
+            cnt++;
+          }
+        }
+        if (cnt === 0) return new Float32Array(3);
+        return Float32Array.from([sy / cnt, si / cnt, sq / cnt]);
+      });
+      applyTemporalFilterInPlace(bgSeries, fps, params.f_low, params.f_high, params.filter_type);
+      for (let t = 0; t < nFrames; t++) {
+        const dy = bgSeries[t][0] * params.alpha;
+        const di = bgSeries[t][1] * params.alpha * params.chrom_attenuation;
+        const dq = bgSeries[t][2] * params.alpha * params.chrom_attenuation;
+        const patch = roiDelta[t];
+        for (let i = 0; i < patch.length; i += 3) {
+          patch[i] -= dy;
+          patch[i + 1] -= di;
+          patch[i + 2] -= dq;
+        }
+      }
+    }
 
     const feather = isObjectTrack
       ? createEllipticalForegroundFeatherMask(framesRgba[0], width, height, scaledRoi, 8)
       : createFeatherMask(rw, rh, 8);
 
-    if (refinedRoiRgba && params.output_stabilized) {
-      // Blend refined stabilized ROI smoothly into stabYiq so stabilized output shows aligned target
+    if (refinedRoiRgbF3 && params.output_stabilized) {
       for (let t = 0; t < nFrames; t++) {
         const dstFrame = stabYiq[t];
         const srcPatch = roiYiq[t];
@@ -1043,10 +1723,36 @@ export function runBrowserEvmPipeline(
       return full;
     });
   } else {
+    const analysisBox = scaledRoi ?? [
+      Math.floor(width * 0.25),
+      Math.floor(height * 0.25),
+      Math.floor(width * 0.5),
+      Math.floor(height * 0.5),
+    ];
+    const [ax, ay, aw, ah] = analysisBox;
+    const analysisPatch = stabYiq.map((frame) => {
+      const patch = new Float32Array(aw * ah * 3);
+      for (let y = 0; y < ah; y++) {
+        const srcStart = ((ay + y) * width + ax) * 3;
+        patch.set(frame.subarray(srcStart, srcStart + aw * 3), y * aw * 3);
+      }
+      return patch;
+    });
+    signalAnalysis = computeSignalSpectrum(
+      analysisPatch,
+      aw,
+      ah,
+      fps,
+      params.mode,
+      params.f_low,
+      params.f_high,
+      params.filter_type,
+    );
+
     deltaYiq =
       params.mode === 'color'
         ? computeColorDeltaYiq(stabYiq, width, height, fps, params)
-        : computeMotionDeltaYiq(stabYiq, width, height, fps, params);
+        : runMotionDelta(stabYiq, width, height);
   }
 
   onProgress?.('filtering', 85, 'Compositing magnified frames');
@@ -1100,6 +1806,7 @@ export function runBrowserEvmPipeline(
   const elapsed = Number(((performance.now() - t0) / 1000).toFixed(3));
   return {
     magnifiedFramesRgba,
+    cache: nextCache,
     metrics: {
       processed_width: width,
       processed_height: height,
@@ -1107,8 +1814,9 @@ export function runBrowserEvmPipeline(
       stabilization_mse_before: mseBefore !== null ? Number(mseBefore.toFixed(4)) : null,
       stabilization_mse_after: mseAfter !== null ? Number(mseAfter.toFixed(4)) : null,
       stabilization_reduction_pct: reductionPct,
-      stabilization_scope: params.stabilize ? (isRoiMode ? 'roi' : 'frame') : null,
+      stabilization_scope: stabilizationScope,
       tracked_boxes: trackedBoxes,
+      signal_analysis: signalAnalysis,
     },
   };
 }

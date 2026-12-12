@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Cpu, Eye, Server, X } from 'lucide-react';
 import {
+  autoDetectBandInBrowser,
+  clearBrowserWorkerCache,
   createSyntheticDemo,
   createSyntheticDemoInBrowser,
   detectEngineMode,
   getJobStatus,
   loadVideoInBrowser,
+  probeLocalVideoFile,
   runEvmInBrowserWorker,
   startProcessing,
   uploadVideo,
@@ -16,8 +19,9 @@ import {
 } from './api/client';
 import { ComparisonPlayer } from './components/ComparisonPlayer';
 import { ControlPanel } from './components/ControlPanel';
+import { LiveCameraMode } from './components/LiveCameraMode';
 import { RoiSelector, type RoiBox } from './components/RoiSelector';
-import { VideoUploader } from './components/VideoUploader';
+import { VideoUploader, type PendingTrimClip } from './components/VideoUploader';
 
 const DEFAULT_PARAMS: EVMParams = {
   mode: 'motion',
@@ -28,10 +32,14 @@ const DEFAULT_PARAMS: EVMParams = {
   lambda_c: 16,
   chrom_attenuation: 0.1,
   filter_type: 'butterworth',
+  motion_algorithm: 'riesz',
   stabilize: true,
   tracking_mode: 'global',
   non_rigid_refinement: true,
+  band_split_stabilization: true,
+  compensate_exposure: true,
   output_stabilized: true,
+  reference_frame: 0,
   roi: null,
   full_resolution: false,
 };
@@ -51,10 +59,13 @@ export default function App() {
   const [engineMode, setEngineMode] = useState<EngineMode>('browser');
   const [serverAvailable, setServerAvailable] = useState(false);
 
+  const [showLiveCamera, setShowLiveCamera] = useState(false);
+  const [pendingTrim, setPendingTrim] = useState<PendingTrimClip | null>(null);
   const [video, setVideo] = useState<UploadResponse | null>(null);
   const [params, setParams] = useState<EVMParams>(DEFAULT_PARAMS);
   const [isLoadingVideo, setIsLoadingVideo] = useState(false);
   const [loadingLabel, setLoadingLabel] = useState<string | null>(null);
+  const [isAutoDetecting, setIsAutoDetecting] = useState(false);
   const [job, setJob] = useState<JobStatusResponse | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -73,6 +84,14 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pendingTrim) {
+        URL.revokeObjectURL(pendingTrim.previewUrl);
+      }
+    };
+  }, [pendingTrim]);
 
   const isProcessing =
     (activeJobId !== null || cancelWorkerRef.current !== null) &&
@@ -133,15 +152,20 @@ export default function App() {
 
   const handleToggleEngine = () => {
     if (!serverAvailable || isProcessing || isLoadingVideo) return;
+    clearBrowserWorkerCache();
     setEngineMode((prev) => (prev === 'server' ? 'browser' : 'server'));
     setVideo(null);
+    setPendingTrim(null);
     setJob(null);
     setActiveJobId(null);
     setError(null);
     setParams(DEFAULT_PARAMS);
   };
 
-  const handleUploadFile = async (file: File) => {
+  const decodeClipNow = async (
+    file: File,
+    trim?: { startTime: number; endTime: number },
+  ) => {
     setError(null);
     setIsLoadingVideo(true);
     setLoadingLabel(
@@ -150,11 +174,15 @@ export default function App() {
     try {
       const uploaded =
         engineMode === 'browser'
-          ? await loadVideoInBrowser(file, (pct) =>
-              setLoadingLabel(`Decoding ${file.name} on device (${pct}%)...`),
+          ? await loadVideoInBrowser(
+              file,
+              (pct) => setLoadingLabel(`Decoding ${file.name} on device (${pct}%)...`),
+              trim,
             )
           : await uploadVideo(file);
 
+      clearBrowserWorkerCache();
+      setPendingTrim(null);
       const band = clampBandToFps(DEFAULT_PARAMS.f_low, DEFAULT_PARAMS.f_high, uploaded.fps);
       setVideo(uploaded);
       setJob(null);
@@ -163,6 +191,7 @@ export default function App() {
         ...DEFAULT_PARAMS,
         ...band,
         roi: null,
+        reference_frame: 0,
         tracking_mode: 'global',
       });
     } catch (err) {
@@ -171,6 +200,29 @@ export default function App() {
       setIsLoadingVideo(false);
       setLoadingLabel(null);
     }
+  };
+
+  const handleUploadFile = async (file: File) => {
+    setError(null);
+    if (engineMode === 'browser') {
+      try {
+        const probed = await probeLocalVideoFile(file);
+        if (probed.duration > 6.5) {
+          setPendingTrim({
+            file,
+            duration: probed.duration,
+            width: probed.width,
+            height: probed.height,
+            previewUrl: probed.previewUrl,
+          });
+          return;
+        }
+        URL.revokeObjectURL(probed.previewUrl);
+      } catch {
+        // Fallback to direct decode attempt
+      }
+    }
+    await decodeClipNow(file);
   };
 
   const handleLoadDemo = async (signalType: 'motion' | 'color' | 'moving_arm') => {
@@ -189,6 +241,8 @@ export default function App() {
           ? await createSyntheticDemoInBrowser(signalType)
           : await createSyntheticDemo(signalType);
 
+      clearBrowserWorkerCache();
+      setPendingTrim(null);
       setVideo(demoVideo);
       setJob(null);
       setActiveJobId(null);
@@ -206,6 +260,7 @@ export default function App() {
           tracking_mode: 'object_track',
           non_rigid_refinement: true,
           output_stabilized: true,
+          reference_frame: 0,
           roi: demoVideo.default_roi ?? null,
         });
       } else if (signalType === 'motion') {
@@ -218,6 +273,7 @@ export default function App() {
           filter_type: 'butterworth',
           chrom_attenuation: 0.1,
           roi: null,
+          reference_frame: 0,
           tracking_mode: 'global',
         });
       } else {
@@ -230,6 +286,7 @@ export default function App() {
           filter_type: 'ideal',
           chrom_attenuation: 1.0,
           roi: null,
+          reference_frame: 0,
           tracking_mode: 'global',
         });
       }
@@ -244,6 +301,8 @@ export default function App() {
   const handleResetVideo = () => {
     cancelWorkerRef.current?.();
     cancelWorkerRef.current = null;
+    clearBrowserWorkerCache();
+    setPendingTrim(null);
     setVideo(null);
     setJob(null);
     setActiveJobId(null);
@@ -258,6 +317,24 @@ export default function App() {
       stabilize: roi !== null ? true : prev.stabilize,
       tracking_mode: roi !== null ? 'object_track' : 'global',
     }));
+  };
+
+  const handleAutoDetectBand = async () => {
+    if (!video || engineMode !== 'browser') return;
+    setIsAutoDetecting(true);
+    setError(null);
+    try {
+      const det = await autoDetectBandInBrowser(video, params.roi);
+      setParams((prev) => ({
+        ...prev,
+        f_low: det.f_low,
+        f_high: det.f_high,
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Auto-detect failed.');
+    } finally {
+      setIsAutoDetecting(false);
+    }
   };
 
   const handleRunProcessing = async () => {
@@ -386,22 +463,37 @@ export default function App() {
           </div>
         )}
 
-        <VideoUploader
-          video={video}
-          isLoading={isLoadingVideo}
-          loadingLabel={loadingLabel}
-          onUploadFile={handleUploadFile}
-          onLoadDemo={handleLoadDemo}
-          onResetVideo={handleResetVideo}
-        />
+        {showLiveCamera ? (
+          <LiveCameraMode onClose={() => setShowLiveCamera(false)} />
+        ) : (
+          <VideoUploader
+            video={video}
+            isLoading={isLoadingVideo}
+            loadingLabel={loadingLabel}
+            pendingTrim={pendingTrim}
+            onUploadFile={handleUploadFile}
+            onConfirmTrim={(file, startTime, endTime) =>
+              void decodeClipNow(file, { startTime, endTime })
+            }
+            onCancelTrim={() => setPendingTrim(null)}
+            onLoadDemo={handleLoadDemo}
+            onOpenLiveCamera={() => setShowLiveCamera(true)}
+            onResetVideo={handleResetVideo}
+          />
+        )}
 
-        {video && (
+        {!showLiveCamera && video && (
           <div className="grid grid-cols-1 items-start gap-4 sm:gap-6 lg:grid-cols-12">
             <div className="lg:col-span-7">
               <RoiSelector
                 video={video}
+                engineMode={engineMode}
                 roi={params.roi}
+                referenceFrame={params.reference_frame}
                 onChange={handleRoiChange}
+                onReferenceFrameChange={(frameIdx) =>
+                  setParams((prev) => ({ ...prev, reference_frame: frameIdx }))
+                }
               />
             </div>
             <div className="lg:col-span-5">
@@ -411,6 +503,8 @@ export default function App() {
                 params={params}
                 onChange={setParams}
                 onRun={handleRunProcessing}
+                onAutoDetectBand={engineMode === 'browser' ? handleAutoDetectBand : undefined}
+                isAutoDetecting={isAutoDetecting}
                 job={job}
                 isProcessing={isProcessing}
               />
@@ -418,7 +512,7 @@ export default function App() {
           </div>
         )}
 
-        {hasCompletedResult && job && (
+        {!showLiveCamera && hasCompletedResult && job && (
           <div ref={comparisonRef}>
             <ComparisonPlayer
               video={video}
@@ -427,6 +521,8 @@ export default function App() {
               frameWidth={job.frame_width}
               frameHeight={job.frame_height}
               frameFps={job.frame_fps}
+              fLow={params.f_low}
+              fHigh={params.f_high}
               metrics={job.metrics}
             />
           </div>

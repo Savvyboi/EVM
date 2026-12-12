@@ -25,9 +25,21 @@ def ideal_bandpass_filter(
     if n_samples < 2:
         return np.zeros_like(data, dtype=np.float32)
 
-    fft = np.fft.rfft(data.astype(np.float32), axis=axis)
+    detrended = signal.detrend(
+        np.asarray(data, dtype=np.float32), axis=axis, type="linear"
+    ).astype(np.float32)
+    fft = np.fft.rfft(detrended, axis=axis)
     freqs = np.fft.rfftfreq(n_samples, d=1.0 / float(fps))
-    mask = (freqs >= f_low) & (freqs <= f_high)
+    in_band = (freqs >= f_low) & (freqs <= f_high)
+    mask = in_band.astype(np.float32)
+    if np.any(in_band):
+        in_idx = np.flatnonzero(in_band)
+        first_in = int(in_idx[0])
+        last_in = int(in_idx[-1])
+        if first_in > 1:
+            mask[first_in - 1] = 0.5
+        if last_in + 1 < len(freqs):
+            mask[last_in + 1] = 0.5
 
     shape = [1] * fft.ndim
     shape[axis] = len(freqs)
@@ -35,6 +47,31 @@ def ideal_bandpass_filter(
 
     filtered = np.fft.irfft(fft, n=n_samples, axis=axis)
     return filtered.astype(np.float32)
+
+
+def lowpass_trajectory_1d(
+    values: np.ndarray,
+    fps: float,
+    f_cut: float,
+    order: int = 2,
+) -> np.ndarray:
+    """Apply a zero-phase Butterworth low-pass filter to a 1D motion trajectory."""
+    arr = np.asarray(values, dtype=np.float64)
+    if len(arr) < 6:
+        return arr.copy()
+    if fps <= 0:
+        raise ValueError(f"fps must be positive, got {fps}")
+
+    nyquist = 0.5 * float(fps)
+    max_cut = max(0.03, 0.45 * float(fps))
+    f_safe = max(0.02, min(float(f_cut), max_cut))
+    wn = min(0.98, max(1e-4, f_safe / nyquist))
+
+    sos = signal.butter(order, wn, btype="lowpass", output="sos")
+    default_pad = 3 * (2 * sos.shape[0] + 1)
+    padlen = min(len(arr) - 1, default_pad)
+    filtered = signal.sosfiltfilt(sos, arr, padlen=padlen)
+    return filtered.astype(np.float64)
 
 
 def butterworth_bandpass_filter(

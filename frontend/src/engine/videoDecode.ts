@@ -1,7 +1,15 @@
 /**
- * Browser-native video frame decoder using HTMLVideoElement + Canvas2D.
- * Fixes i=0 seeked hangs, mobile VFR frame stalls, and Infinity WebM durations.
+ * Browser-native video probe & frame decoder using HTMLVideoElement + Canvas2D.
+ * Supports clip trimming (startTime..endTime), iOS Safari blank frame 0 recovery,
+ * truncated tail timeout guards, and Infinity WebM duration fallback.
  */
+
+export interface ProbedVideoInfo {
+  duration: number;
+  width: number;
+  height: number;
+  previewUrl: string;
+}
 
 export interface DecodedVideoFrames {
   framesRgba: Uint8ClampedArray[];
@@ -39,7 +47,7 @@ function waitForEventWithTimeout(
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       cleanup();
-      resolve(false); // timed out gracefully
+      resolve(false);
     }, timeoutMs);
 
     const onOk = () => {
@@ -61,12 +69,55 @@ function waitForEventWithTimeout(
   });
 }
 
+export async function probeLocalVideoFile(file: File): Promise<ProbedVideoInfo> {
+  const previewUrl = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'metadata';
+  video.src = previewUrl;
+  video.load();
+
+  try {
+    if (video.readyState < 1) {
+      const ok = await waitForEventWithTimeout(video, 'loadedmetadata', 6000);
+      if (!ok) {
+        throw new Error('Timed out reading video metadata. Try an MP4/MOV clip.');
+      }
+    }
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 4.0;
+    return {
+      duration,
+      width: video.videoWidth || 320,
+      height: video.videoHeight || 240,
+      previewUrl,
+    };
+  } catch (err) {
+    URL.revokeObjectURL(previewUrl);
+    throw err;
+  } finally {
+    video.removeAttribute('src');
+    video.load();
+  }
+}
+
+function isBlankFrame(data: Uint8ClampedArray): boolean {
+  // Sample sparsely across frame; all-zero RGB indicates decoder hadn't painted yet
+  const step = Math.max(16, Math.floor(data.length / 200) * 4);
+  for (let i = 0; i < data.length; i += step) {
+    if (data[i] > 2 || data[i + 1] > 2 || data[i + 2] > 2) return false;
+  }
+  return true;
+}
+
 export async function decodeVideoFile(
   file: File,
   options: {
     maxWidth?: number;
     targetFps?: number;
     maxDurationSec?: number;
+    startTime?: number;
+    endTime?: number;
     onProgress?: (pct: number) => void;
   } = {},
 ): Promise<DecodedVideoFrames> {
@@ -90,7 +141,6 @@ export async function decodeVideoFile(
       }
     }
     if (video.readyState < 2) {
-      // Wait briefly for first frame to be decoded
       await waitForEventWithTimeout(video, 'loadeddata', 2500);
     }
 
@@ -110,7 +160,11 @@ export async function decodeVideoFile(
       procH = Math.max(16, Math.floor(origHeight / 2) * 2);
     }
 
-    const usedDuration = Math.min(rawDuration, maxDurationSec);
+    const trimStart = Math.max(0, Math.min(rawDuration - 0.5, options.startTime ?? 0));
+    const maxEnd = Math.min(rawDuration, trimStart + maxDurationSec);
+    const trimEnd = Math.max(trimStart + 0.5, Math.min(maxEnd, options.endTime ?? maxEnd));
+    const usedDuration = trimEnd - trimStart;
+
     const frameCount = Math.max(12, Math.min(144, Math.round(usedDuration * targetFps)));
     const effectiveFps = frameCount / usedDuration;
 
@@ -124,20 +178,27 @@ export async function decodeVideoFile(
     let thumbnailDataUrl = '';
 
     for (let i = 0; i < frameCount; i++) {
-      const t = Math.min(Math.max(0, i / effectiveFps), Math.max(0, rawDuration - 0.01));
+      // Slight 1ms offset on t=0 helps iOS Safari paint frame 0 reliably
+      const rawT = trimStart + i / effectiveFps;
+      const t = Math.min(Math.max(0.001, rawT), Math.max(0.001, rawDuration - 0.01));
       const alreadyAtFrame = Math.abs(video.currentTime - t) < 1e-4 && video.readyState >= 2;
       if (!alreadyAtFrame) {
         const seekWait = waitForEventWithTimeout(video, 'seeked', 3000);
         video.currentTime = t;
         const okSeek = await seekWait;
         if (!okSeek && framesRgba.length > 0) {
-          // Graceful stop on truncated/corrupt tail frame instead of hanging forever
           break;
         }
       }
 
       ctx.drawImage(video, 0, 0, procW, procH);
-      const data = ctx.getImageData(0, 0, procW, procH).data;
+      let data = ctx.getImageData(0, 0, procW, procH).data;
+      if (i === 0 && isBlankFrame(data)) {
+        await new Promise((r) => requestAnimationFrame(r));
+        ctx.drawImage(video, 0, 0, procW, procH);
+        data = ctx.getImageData(0, 0, procW, procH).data;
+      }
+
       framesRgba.push(new Uint8ClampedArray(data));
       if (i === 0) {
         thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.9);
@@ -151,10 +212,10 @@ export async function decodeVideoFile(
 
     const actualCount = framesRgba.length;
     const actualDuration = actualCount / effectiveFps;
-    const clippedNotice =
-      rawDuration > maxDurationSec + 0.25
-        ? `Clipped to first ${maxDurationSec.toFixed(0)}s (${procW}×${procH} @ ${effectiveFps.toFixed(0)} fps) for mobile memory safety.`
-        : undefined;
+    const wasTrimmed = rawDuration > usedDuration + 0.25;
+    const clippedNotice = wasTrimmed
+      ? `Processed ${trimStart.toFixed(1)}s–${(trimStart + actualDuration).toFixed(1)}s (${procW}×${procH} @ ${effectiveFps.toFixed(0)} fps) for mobile memory safety.`
+      : undefined;
 
     return {
       framesRgba,

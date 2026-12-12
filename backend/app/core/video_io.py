@@ -34,9 +34,12 @@ def yiq_to_rgb(img_yiq: np.ndarray) -> np.ndarray:
     return arr @ YIQ_TO_RGB.T
 
 
-def bgr_to_yiq(frames_bgr_u8: np.ndarray) -> np.ndarray:
-    """Convert uint8 BGR frame(s) (..., H, W, 3) to float32 YIQ."""
-    rgb = frames_bgr_u8[..., ::-1].astype(np.float32) / 255.0
+def bgr_to_yiq(frames_bgr: np.ndarray) -> np.ndarray:
+    """Convert uint8 [0, 255] or float32 [0, 1] BGR frame(s) (..., H, W, 3) to float32 YIQ."""
+    if frames_bgr.dtype == np.uint8:
+        rgb = frames_bgr[..., ::-1].astype(np.float32) / 255.0
+    else:
+        rgb = np.asarray(frames_bgr[..., ::-1], dtype=np.float32)
     return rgb_to_yiq(rgb)
 
 

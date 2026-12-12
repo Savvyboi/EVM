@@ -1,7 +1,17 @@
 import type { WorkerRequest, WorkerResponse } from '../engine/evm.worker';
-import { decodeVideoFile, frameRgbaToDataUrl } from '../engine/videoDecode';
+import { decodeVideoFile, frameRgbaToDataUrl, probeLocalVideoFile } from '../engine/videoDecode';
 
 export type EngineMode = 'browser' | 'server';
+
+export interface SignalSpectrum {
+  times: number[];
+  waveform: number[];
+  freqs: number[];
+  magnitudes: number[];
+  peak_freq_hz: number | null;
+  peak_bpm: number | null;
+  snr: number | null;
+}
 
 export interface UploadResponse {
   video_id: string;
@@ -30,10 +40,14 @@ export interface EVMParams {
   lambda_c: number;
   chrom_attenuation: number;
   filter_type: 'butterworth' | 'ideal';
+  motion_algorithm: 'riesz' | 'linear';
   stabilize: boolean;
   tracking_mode: 'global' | 'object_track' | 'roi_crop';
   non_rigid_refinement: boolean;
+  band_split_stabilization: boolean;
+  compensate_exposure: boolean;
   output_stabilized: boolean;
+  reference_frame: number;
   roi: [number, number, number, number] | null;
   full_resolution: boolean;
 }
@@ -52,6 +66,7 @@ export interface JobMetrics {
   stabilization_reduction_pct: number | null;
   stabilization_scope?: 'frame' | 'roi' | null;
   tracked_boxes?: number[][] | null;
+  signal_analysis?: SignalSpectrum | null;
 }
 
 export interface JobStatusResponse {
@@ -180,11 +195,45 @@ export async function getJobStatus(jobId: string): Promise<JobStatusResponse> {
   });
 }
 
-// ---------- On-Device Browser Engine Wrappers ----------
+export function getServerFrameUrl(videoId: string, frameIdx: number): string {
+  return `/api/videos/${encodeURIComponent(videoId)}/frame/${Math.max(0, Math.round(frameIdx))}`;
+}
+
+// ---------- Persistent Browser Worker & Stabilization Cache ----------
+
+let sharedWorker: Worker | null = null;
+let workerBusy = false;
+
+function getSharedWorker(): Worker {
+  if (!sharedWorker) {
+    sharedWorker = new Worker(new URL('../engine/evm.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+  }
+  return sharedWorker;
+}
+
+function resetSharedWorker(): void {
+  if (sharedWorker) {
+    sharedWorker.terminate();
+    sharedWorker = null;
+  }
+  workerBusy = false;
+}
+
+export function clearBrowserWorkerCache(): void {
+  if (sharedWorker && !workerBusy) {
+    const req: WorkerRequest = { type: 'clear_cache' };
+    sharedWorker.postMessage(req);
+  }
+}
+
+export { probeLocalVideoFile };
 
 export async function loadVideoInBrowser(
   file: File,
   onDecodeProgress?: (pct: number) => void,
+  trim?: { startTime: number; endTime: number },
 ): Promise<UploadResponse> {
   const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
   const maxWidth = isMobile ? 360 : 480;
@@ -192,6 +241,8 @@ export async function loadVideoInBrowser(
     maxWidth,
     targetFps: 24,
     maxDurationSec: 6.0,
+    startTime: trim?.startTime,
+    endTime: trim?.endTime,
     onProgress: onDecodeProgress,
   });
 
@@ -257,19 +308,69 @@ export function createSyntheticDemoInBrowser(
   });
 }
 
+export function autoDetectBandInBrowser(
+  video: UploadResponse,
+  roi: [number, number, number, number] | null,
+): Promise<{ f_low: number; f_high: number; peak_freq_hz: number | null; peak_bpm: number | null }> {
+  return new Promise((resolve, reject) => {
+    if (!video.browser_frames || !video.browser_width || !video.browser_height) {
+      reject(new Error('Auto-detect requires decoded frames in browser mode.'));
+      return;
+    }
+
+    const worker = new Worker(new URL('../engine/evm.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      const msg = event.data;
+      if (msg.type === 'auto_detect_done') {
+        worker.terminate();
+        resolve({
+          f_low: msg.f_low,
+          f_high: msg.f_high,
+          peak_freq_hz: msg.peak_freq_hz,
+          peak_bpm: msg.peak_bpm,
+        });
+      } else if (msg.type === 'error') {
+        worker.terminate();
+        reject(new Error(msg.error));
+      }
+    };
+
+    worker.onerror = (err) => {
+      worker.terminate();
+      reject(new Error(err.message || 'Auto-detect worker failed'));
+    };
+
+    const framesBuffers = video.browser_frames.map((frame) => {
+      const clone = new Uint8ClampedArray(frame);
+      return clone.buffer as ArrayBuffer;
+    });
+
+    const req: WorkerRequest = {
+      type: 'auto_detect',
+      framesBuffers,
+      width: video.browser_width,
+      height: video.browser_height,
+      fps: video.fps,
+      roi,
+    };
+    worker.postMessage(req, framesBuffers);
+  });
+}
+
 export function runEvmInBrowserWorker(
   video: UploadResponse,
   params: EVMParams,
   onProgress: (update: JobStatusResponse) => void,
 ): { promise: Promise<JobStatusResponse>; cancel: () => void } {
   const jobId = `bjob_${Date.now().toString(36)}`;
-  let worker: Worker | null = null;
+  let canceled = false;
 
   const cancel = () => {
-    if (worker) {
-      worker.terminate();
-      worker = null;
-    }
+    canceled = true;
+    resetSharedWorker();
   };
 
   const promise = new Promise<JobStatusResponse>((resolve, reject) => {
@@ -278,11 +379,14 @@ export function runEvmInBrowserWorker(
       return;
     }
 
-    worker = new Worker(new URL('../engine/evm.worker.ts', import.meta.url), {
-      type: 'module',
-    });
+    if (workerBusy) {
+      resetSharedWorker();
+    }
+    const worker = getSharedWorker();
+    workerBusy = true;
 
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      if (canceled) return;
       const msg = event.data;
       if (msg.type === 'progress') {
         onProgress({
@@ -296,10 +400,9 @@ export function runEvmInBrowserWorker(
           metrics: null,
         });
       } else if (msg.type === 'done') {
-        worker?.terminate();
-        worker = null;
+        workerBusy = false;
         const magnifiedFrames = msg.magnifiedBuffers.map((buf) => new Uint8ClampedArray(buf));
-        const completed: JobStatusResponse = {
+        resolve({
           job_id: jobId,
           video_id: video.video_id,
           status: 'completed',
@@ -312,18 +415,16 @@ export function runEvmInBrowserWorker(
           frame_width: msg.metrics.processed_width,
           frame_height: msg.metrics.processed_height,
           frame_fps: video.fps,
-        };
-        resolve(completed);
+        });
       } else if (msg.type === 'error') {
-        worker?.terminate();
-        worker = null;
+        workerBusy = false;
         reject(new Error(msg.error));
       }
     };
 
     worker.onerror = (err) => {
-      worker?.terminate();
-      worker = null;
+      if (canceled) return;
+      resetSharedWorker();
       reject(new Error(err.message || 'Web Worker execution failed'));
     };
 
@@ -334,6 +435,7 @@ export function runEvmInBrowserWorker(
 
     const req: WorkerRequest = {
       type: 'run',
+      videoId: video.video_id,
       framesBuffers,
       width: video.browser_width,
       height: video.browser_height,

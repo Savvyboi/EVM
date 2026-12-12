@@ -1,6 +1,7 @@
 /**
  * Coarse-to-fine 4-DOF Similarity Inverse-Compositional Lucas-Kanade (IC-LK)
- * global & moving-object stabilizer, plus coarse regularized non-rigid mesh refinement.
+ * global & moving-object stabilizer, band-split trajectory smoothing,
+ * float32 zero-quantization warping, and coarse regularized non-rigid mesh refinement.
  */
 
 export interface SimilarityTransform {
@@ -21,6 +22,16 @@ function rgbaToGray(rgba: Uint8ClampedArray, width: number, height: number): Flo
   for (let i = 0; i < n; i++) {
     const o = i * 4;
     gray[i] = 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
+  }
+  return gray;
+}
+
+function float3RgbToGray255(rgb: Float32Array, width: number, height: number): Float32Array {
+  const n = width * height;
+  const gray = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = i * 3;
+    gray[i] = (0.299 * rgb[o] + 0.587 * rgb[o + 1] + 0.114 * rgb[o + 2]) * 255;
   }
   return gray;
 }
@@ -113,7 +124,6 @@ export function buildForegroundWeights(
   roi: [number, number, number, number],
 ): Float32Array {
   const [rx, ry, rw, rh] = roi;
-  // Estimate background color from a 3px ring outside the ROI (or ROI corners if touching frame edge)
   let bgR = 0;
   let bgG = 0;
   let bgB = 0;
@@ -151,7 +161,6 @@ export function buildForegroundWeights(
     const ny = (ly + 0.5 - halfH) / halfH;
     for (let lx = 0; lx < rw; lx++) {
       const nx = (lx + 0.5 - halfW) / halfW;
-      // Smooth elliptical center prior inside the ROI
       const r2 = nx * nx + ny * ny;
       const spatialPrior = Math.max(0.08, Math.min(1.0, Math.exp(-1.1 * Math.max(0, r2 - 0.35))));
 
@@ -159,7 +168,6 @@ export function buildForegroundWeights(
       if (hasBorder) {
         const o = ((ry + ly) * width + (rx + lx)) * 4;
         const diff = Math.hypot(rgba[o] - bgR, rgba[o + 1] - bgG, rgba[o + 2] - bgB);
-        // Downweight pixels near ROI corners that match surrounding background color
         if (r2 > 0.65 && diff < 22) {
           colorContrast = 0.2;
         }
@@ -257,7 +265,9 @@ function buildLevelTemplate(
       }
     }
 
-    const minRequired = roiScaled ? Math.max(8, Math.min(24, Math.floor(((xMax - xMin) * (yMax - yMin)) / 16))) : 24;
+    const minRequired = roiScaled
+      ? Math.max(8, Math.min(24, Math.floor(((xMax - xMin) * (yMax - yMin)) / 16)))
+      : 24;
     if (xs.length < minRequired) return null;
 
     return {
@@ -277,7 +287,6 @@ function buildLevelTemplate(
     };
   };
 
-  // Try crisp gradients first, relax threshold before ever falling back to full frame
   return (
     buildWithThreshold(4.0) ??
     buildWithThreshold(0.8) ??
@@ -311,14 +320,15 @@ function solveIcLkAtLevel(
   initScale: number,
   allowScale: boolean,
   maxIters: number,
-): { tx: number; ty: number; theta: number; scale: number } {
+): { tx: number; ty: number; theta: number; scale: number; meanAbsErr: number } {
   let tx = initTx;
   let ty = initTy;
   let theta = initTheta;
   let scale = initScale;
+  let lastMeanAbsErr = 999;
 
   if (tmpl.count < 8) {
-    return { tx, ty, theta, scale };
+    return { tx, ty, theta, scale, meanAbsErr: lastMeanAbsErr };
   }
 
   const w = tmpl.w;
@@ -372,16 +382,17 @@ function solveIcLkAtLevel(
 
     if (validCount < 8 || sumWeight <= 1e-6) break;
 
-    // Zero-mean illumination offset removal so shading changes on moving objects don't drift
     const meanOffset = sumDiff / sumWeight;
 
     H.fill(0);
     b.fill(0);
+    let weightedAbsErr = 0;
 
     for (let k = 0; k < tmpl.count; k++) {
       if (!validMask[k]) continue;
       const err = sampledArr[k] - tmpl.tVal[k] - meanOffset;
       const absErr = Math.abs(err);
+      weightedAbsErr += tmpl.priorW[k] * absErr;
       const huber = absErr > huberTau ? huberTau / absErr : 1.0;
       const weight = tmpl.priorW[k] * huber;
 
@@ -411,6 +422,8 @@ function solveIcLkAtLevel(
       b[3] += w3 * err;
     }
 
+    lastMeanAbsErr = weightedAbsErr / sumWeight;
+
     H[4] = H[1];
     H[8] = H[2];
     H[9] = H[6];
@@ -418,7 +431,6 @@ function solveIcLkAtLevel(
     H[13] = H[7];
     H[14] = H[11];
 
-    // Regularize rotation and scale (if disabled, lock ds = 0)
     H[10] += 1e-2;
     H[15] = allowScale ? H[15] + 1e-2 : 1.0;
     if (!allowScale) b[3] = 0;
@@ -436,7 +448,6 @@ function solveIcLkAtLevel(
       break;
     }
 
-    // Baker-Matthews SE(2)+Scale inverse composition: W(p_new) = W(p) o W(dp)^-1
     const sd = allowScale ? Math.min(1.15, Math.max(0.85, 1.0 + dscale)) : 1.0;
     const invSd = 1.0 / sd;
     const cd = Math.cos(dtheta);
@@ -459,35 +470,21 @@ function solveIcLkAtLevel(
     }
   }
 
-  return { tx, ty, theta, scale };
+  return { tx, ty, theta, scale, meanAbsErr: lastMeanAbsErr };
 }
 
-function runInternalStabilization(
-  framesRgba: Uint8ClampedArray[],
+function buildTemplatesForFrame(
+  rgba: Uint8ClampedArray,
   width: number,
   height: number,
   roi: RoiRect,
   allowScale: boolean,
   useFgWeights: boolean,
-  onProgress?: (frac: number) => void,
-): SimilarityTransform[] {
-  const nFrames = framesRgba.length;
-  const cx0 = roi ? roi[0] + roi[2] / 2 : width / 2;
-  const cy0 = roi ? roi[1] + roi[3] / 2 : height / 2;
-  if (nFrames === 0) return [];
-
-  const transforms: SimilarityTransform[] = [{ tx: 0, ty: 0, theta: 0, scale: 1.0, cx: cx0, cy: cy0 }];
-  if (nFrames === 1) {
-    onProgress?.(1);
-    return transforms;
-  }
-
-  const fgWeights = useFgWeights && roi ? buildForegroundWeights(framesRgba[0], width, height, roi) : null;
-  const gray0 = rgbaToGray(framesRgba[0], width, height);
-  const pyr0 = buildGrayPyramid(gray0, width, height, 3);
-  const numLevels = pyr0.length;
-
-  const templates: LevelTemplate[] = pyr0.map((lvl, lIdx) => {
+): { pyr: Array<{ data: Float32Array; w: number; h: number }>; templates: LevelTemplate[] } {
+  const fgWeights = useFgWeights && roi ? buildForegroundWeights(rgba, width, height, roi) : null;
+  const gray = rgbaToGray(rgba, width, height);
+  const pyr = buildGrayPyramid(gray, width, height, 3);
+  const templates = pyr.map((lvl, lIdx) => {
     const s = 1 / Math.pow(2, lIdx);
     const roiScaled: [number, number, number, number] | null = roi
       ? [
@@ -500,58 +497,175 @@ function runInternalStabilization(
     const stride = lIdx === 0 ? 2 : 1;
     return buildLevelTemplate(lvl.data, lvl.w, lvl.h, roiScaled, stride, fgWeights, roi, allowScale);
   });
+  return { pyr, templates };
+}
 
-  let prevTx = 0;
-  let prevTy = 0;
-  let prevTheta = 0;
-  let prevScale = 1.0;
+function solvePyramidPair(
+  templates: LevelTemplate[],
+  pyrT: Array<{ data: Float32Array; w: number; h: number }>,
+  init: { tx: number; ty: number; theta: number; scale: number },
+  allowScale: boolean,
+): { tx: number; ty: number; theta: number; scale: number; meanAbsErr: number } {
+  const numLevels = templates.length;
+  const coarsestScale = 1 / Math.pow(2, numLevels - 1);
+  let tx = init.tx * coarsestScale;
+  let ty = init.ty * coarsestScale;
+  let theta = init.theta;
+  let scale = init.scale;
+  let meanAbsErr = 999;
 
-  for (let t = 1; t < nFrames; t++) {
-    const grayT = rgbaToGray(framesRgba[t], width, height);
-    const pyrT = buildGrayPyramid(grayT, width, height, numLevels);
+  for (let l = numLevels - 1; l >= 0; l--) {
+    const res = solveIcLkAtLevel(
+      templates[l],
+      pyrT[l].data,
+      tx,
+      ty,
+      theta,
+      scale,
+      allowScale,
+      l === 0 ? 10 : 14,
+    );
+    tx = res.tx;
+    ty = res.ty;
+    theta = res.theta;
+    scale = res.scale;
+    meanAbsErr = res.meanAbsErr;
 
-    const coarsestScale = 1 / Math.pow(2, numLevels - 1);
-    let tx = prevTx * coarsestScale;
-    let ty = prevTy * coarsestScale;
-    let theta = prevTheta;
-    let scale = prevScale;
-
-    for (let l = numLevels - 1; l >= 0; l--) {
-      const res = solveIcLkAtLevel(
-        templates[l],
-        pyrT[l].data,
-        tx,
-        ty,
-        theta,
-        scale,
-        allowScale,
-        l === 0 ? 10 : 14,
-      );
-      tx = res.tx;
-      ty = res.ty;
-      theta = res.theta;
-      scale = res.scale;
-
-      if (l > 0) {
-        tx *= 2.0;
-        ty *= 2.0;
-      }
+    if (l > 0) {
+      tx *= 2.0;
+      ty *= 2.0;
     }
-
-    if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(theta) || !Number.isFinite(scale)) {
-      tx = prevTx;
-      ty = prevTy;
-      theta = prevTheta;
-      scale = prevScale;
-    }
-
-    transforms.push({ tx, ty, theta, scale, cx: cx0, cy: cy0 });
-    prevTx = tx;
-    prevTy = ty;
-    prevTheta = theta;
-    prevScale = scale;
-    onProgress?.((t + 1) / nFrames);
   }
+  return { tx, ty, theta, scale, meanAbsErr };
+}
+
+function runInternalStabilization(
+  framesRgba: Uint8ClampedArray[],
+  width: number,
+  height: number,
+  roi: RoiRect,
+  allowScale: boolean,
+  useFgWeights: boolean,
+  refIdx = 0,
+  onProgress?: (frac: number) => void,
+): SimilarityTransform[] {
+  const nFrames = framesRgba.length;
+  const cx0 = roi ? roi[0] + roi[2] / 2 : width / 2;
+  const cy0 = roi ? roi[1] + roi[3] / 2 : height / 2;
+  if (nFrames === 0) return [];
+
+  const ref = Math.max(0, Math.min(nFrames - 1, Math.round(refIdx)));
+  const transforms: SimilarityTransform[] = new Array(nFrames);
+  transforms[ref] = { tx: 0, ty: 0, theta: 0, scale: 1.0, cx: cx0, cy: cy0 };
+
+  if (nFrames === 1) {
+    onProgress?.(1);
+    return transforms;
+  }
+
+  const { pyr: pyrRef, templates: refTemplates } = buildTemplatesForFrame(
+    framesRgba[ref],
+    width,
+    height,
+    roi,
+    allowScale,
+    useFgWeights,
+  );
+  const numLevels = pyrRef.length;
+
+  let processedCount = 1;
+
+  const trackDirection = (indices: number[]) => {
+    let prevTx = 0;
+    let prevTy = 0;
+    let prevTheta = 0;
+    let prevScale = 1.0;
+    let prevIdx = ref;
+
+    for (const t of indices) {
+      const grayT = rgbaToGray(framesRgba[t], width, height);
+      const pyrT = buildGrayPyramid(grayT, width, height, numLevels);
+
+      let sol = solvePyramidPair(
+        refTemplates,
+        pyrT,
+        { tx: prevTx, ty: prevTy, theta: prevTheta, scale: prevScale },
+        allowScale,
+      );
+
+      // Sequential frame-to-frame fallback when direct ref -> t fails during fast swings
+      if (allowScale && roi && sol.meanAbsErr > 22 && prevIdx !== ref) {
+        const prevRoi: [number, number, number, number] = [
+          Math.max(0, Math.min(width - 8, Math.round(roi[0] + prevTx))),
+          Math.max(0, Math.min(height - 8, Math.round(roi[1] + prevTy))),
+          Math.max(8, Math.min(width, Math.round(roi[2] * prevScale))),
+          Math.max(8, Math.min(height, Math.round(roi[3] * prevScale))),
+        ];
+        const { templates: prevTemplates } = buildTemplatesForFrame(
+          framesRgba[prevIdx],
+          width,
+          height,
+          prevRoi,
+          true,
+          true,
+        );
+        const step = solvePyramidPair(
+          prevTemplates,
+          pyrT,
+          { tx: 0, ty: 0, theta: 0, scale: 1.0 },
+          true,
+        );
+        if (step.meanAbsErr < sol.meanAbsErr) {
+          // Compose W_prev followed by W_step centered at prev center (c + prevT)
+          const composed = solvePyramidPair(
+            refTemplates,
+            pyrT,
+            {
+              tx: prevTx + step.tx,
+              ty: prevTy + step.ty,
+              theta: prevTheta + step.theta,
+              scale: prevScale * step.scale,
+            },
+            true,
+          );
+          sol = composed.meanAbsErr <= step.meanAbsErr + 4
+            ? composed
+            : {
+                tx: prevTx + step.tx,
+                ty: prevTy + step.ty,
+                theta: prevTheta + step.theta,
+                scale: prevScale * step.scale,
+                meanAbsErr: step.meanAbsErr,
+              };
+        }
+      }
+
+      let { tx, ty, theta, scale } = sol;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(theta) || !Number.isFinite(scale)) {
+        tx = prevTx;
+        ty = prevTy;
+        theta = prevTheta;
+        scale = prevScale;
+      }
+
+      transforms[t] = { tx, ty, theta, scale, cx: cx0, cy: cy0 };
+      prevTx = tx;
+      prevTy = ty;
+      prevTheta = theta;
+      prevScale = scale;
+      prevIdx = t;
+      processedCount++;
+      onProgress?.(processedCount / nFrames);
+    }
+  };
+
+  const forward: number[] = [];
+  for (let t = ref + 1; t < nFrames; t++) forward.push(t);
+  const backward: number[] = [];
+  for (let t = ref - 1; t >= 0; t--) backward.push(t);
+
+  trackDirection(forward);
+  trackDirection(backward);
 
   return transforms;
 }
@@ -562,8 +676,9 @@ export function computeRigidTransforms(
   height: number,
   roi: RoiRect = null,
   onProgress?: (frac: number) => void,
+  refIdx = 0,
 ): SimilarityTransform[] {
-  return runInternalStabilization(framesRgba, width, height, roi, false, false, onProgress);
+  return runInternalStabilization(framesRgba, width, height, roi, false, false, refIdx, onProgress);
 }
 
 export function computeObjectTransforms(
@@ -572,13 +687,13 @@ export function computeObjectTransforms(
   height: number,
   roi: [number, number, number, number],
   onProgress?: (frac: number) => void,
+  refIdx = 0,
 ): { transforms: SimilarityTransform[]; trackedBoxes: number[][] } {
-  const transforms = runInternalStabilization(framesRgba, width, height, roi, true, true, onProgress);
+  const transforms = runInternalStabilization(framesRgba, width, height, roi, true, true, refIdx, onProgress);
   const [rx, ry, rw, rh] = roi;
   const cx0 = rx + rw / 2;
   const cy0 = ry + rh / 2;
 
-  // Frame 0 box [cx, cy, w, h, angleRad] mapped into Frame t coordinates
   const trackedBoxes = transforms.map((tr) => [
     Number((cx0 + tr.tx).toFixed(2)),
     Number((cy0 + tr.ty).toFixed(2)),
@@ -590,25 +705,131 @@ export function computeObjectTransforms(
   return { transforms, trackedBoxes };
 }
 
-export function warpRgbaFrames(
+// ---------- Band-Split Trajectory Low-Pass Filter ----------
+
+function lowpassButterworthOrder2(sig: Float64Array, fps: number, fCut: number): Float64Array {
+  const n = sig.length;
+  if (n < 6 || fps <= 0) return new Float64Array(sig);
+
+  const nyquist = 0.5 * fps;
+  const fc = Math.max(0.02, Math.min(fCut, nyquist * 0.85));
+  const wc = Math.tan((Math.PI * fc) / fps);
+  const k1 = Math.SQRT2 * wc;
+  const k2 = wc * wc;
+  const norm = 1 / (1 + k1 + k2);
+  const b0 = k2 * norm;
+  const b1 = 2 * b0;
+  const b2 = b0;
+  const a1 = 2 * (k2 - 1) * norm;
+  const a2 = (1 - k1 + k2) * norm;
+
+  const padLen = Math.min(n - 1, 15);
+  const total = n + 2 * padLen;
+  const buf = new Float64Array(total);
+  const first = sig[0];
+  const last = sig[n - 1];
+
+  for (let p = 0; p < padLen; p++) buf[p] = 2 * first - sig[padLen - p];
+  for (let i = 0; i < n; i++) buf[padLen + i] = sig[i];
+  for (let p = 0; p < padLen; p++) buf[padLen + n + p] = 2 * last - sig[n - 2 - p];
+
+  const pass = (arr: Float64Array) => {
+    const x0 = arr[0];
+    let z1 = (b1 + b2 - (a1 + a2)) * x0;
+    let z2 = (b2 - a2) * x0;
+    for (let i = 0; i < arr.length; i++) {
+      const x = arr[i];
+      const y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
+      arr[i] = y;
+    }
+  };
+
+  pass(buf);
+  buf.reverse();
+  pass(buf);
+  buf.reverse();
+
+  return buf.slice(padLen, padLen + n);
+}
+
+export function smoothTransformsBandSplit(
+  transforms: SimilarityTransform[],
+  fps: float | number,
+  fLow: number,
+): SimilarityTransform[] {
+  const n = transforms.length;
+  if (n < 6 || fLow <= 0.1 || fps <= 0) return transforms;
+
+  const nyquist = 0.5 * fps;
+  const fCut = Math.min(0.65 * fLow, 0.45 * nyquist);
+  if (fCut <= 0.02) return transforms;
+
+  const txs = new Float64Array(n);
+  const tys = new Float64Array(n);
+  const thetas = new Float64Array(n);
+  const logScales = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    txs[i] = transforms[i].tx;
+    tys[i] = transforms[i].ty;
+    let th = transforms[i].theta;
+    if (i > 0) {
+      while (th - thetas[i - 1] > Math.PI) th -= 2 * Math.PI;
+      while (th - thetas[i - 1] < -Math.PI) th += 2 * Math.PI;
+    }
+    thetas[i] = th;
+    logScales[i] = Math.log(Math.max(0.1, transforms[i].scale));
+  }
+
+  const sTx = lowpassButterworthOrder2(txs, fps, fCut);
+  const sTy = lowpassButterworthOrder2(tys, fps, fCut);
+  const sTh = lowpassButterworthOrder2(thetas, fps, fCut);
+  const sLs = lowpassButterworthOrder2(logScales, fps, fCut);
+
+  return transforms.map((tr, i) => ({
+    tx: sTx[i],
+    ty: sTy[i],
+    theta: sTh[i],
+    scale: Math.exp(sLs[i]),
+    cx: tr.cx,
+    cy: tr.cy,
+  }));
+}
+
+type float = number;
+
+// ---------- Float32 & Uint8 Warping ----------
+
+export function warpRgbaToFloat3Rgb(
   framesRgba: Uint8ClampedArray[],
   width: number,
   height: number,
   transforms: SimilarityTransform[],
-): Uint8ClampedArray[] {
+): Float32Array[] {
+  const inv255 = 1 / 255;
   return framesRgba.map((frame, t) => {
     const { tx, ty, theta, scale, cx, cy } = transforms[t];
+    const out = new Float32Array(width * height * 3);
     if (
       Math.abs(tx) < 1e-5 &&
       Math.abs(ty) < 1e-5 &&
       Math.abs(theta) < 1e-6 &&
       Math.abs(scale - 1) < 1e-6
     ) {
-      return new Uint8ClampedArray(frame);
+      for (let p = 0; p < width * height; p++) {
+        const s = p * 4;
+        const d = p * 3;
+        out[d] = frame[s] * inv255;
+        out[d + 1] = frame[s + 1] * inv255;
+        out[d + 2] = frame[s + 2] * inv255;
+      }
+      return out;
     }
+
     const a = scale * Math.cos(theta);
     const b = scale * Math.sin(theta);
-    const out = new Uint8ClampedArray(frame.length);
 
     for (let y = 0; y < height; y++) {
       const dy = y - cy;
@@ -623,26 +844,42 @@ export function warpRgbaFrames(
         const y1 = Math.min(height - 1, y0 + 1);
         const fx = wx - x0;
         const fy = wy - y0;
-        const w00 = (1 - fx) * (1 - fy);
-        const w10 = fx * (1 - fy);
-        const w01 = (1 - fx) * fy;
-        const w11 = fx * fy;
+        const w00 = (1 - fx) * (1 - fy) * inv255;
+        const w10 = fx * (1 - fy) * inv255;
+        const w01 = (1 - fx) * fy * inv255;
+        const w11 = fx * fy * inv255;
 
         const o00 = (y0 * width + x0) * 4;
         const o10 = (y0 * width + x1) * 4;
         const o01 = (y1 * width + x0) * 4;
         const o11 = (y1 * width + x1) * 4;
-        const dst = (y * width + x) * 4;
+        const dst = (y * width + x) * 3;
 
-        out[dst] = Math.round(w00 * frame[o00] + w10 * frame[o10] + w01 * frame[o01] + w11 * frame[o11]);
-        out[dst + 1] = Math.round(
-          w00 * frame[o00 + 1] + w10 * frame[o10 + 1] + w01 * frame[o01 + 1] + w11 * frame[o11 + 1],
-        );
-        out[dst + 2] = Math.round(
-          w00 * frame[o00 + 2] + w10 * frame[o10 + 2] + w01 * frame[o01 + 2] + w11 * frame[o11 + 2],
-        );
-        out[dst + 3] = 255;
+        out[dst] = w00 * frame[o00] + w10 * frame[o10] + w01 * frame[o01] + w11 * frame[o11];
+        out[dst + 1] = w00 * frame[o00 + 1] + w10 * frame[o10 + 1] + w01 * frame[o01 + 1] + w11 * frame[o11 + 1];
+        out[dst + 2] = w00 * frame[o00 + 2] + w10 * frame[o10 + 2] + w01 * frame[o01 + 2] + w11 * frame[o11 + 2];
       }
+    }
+    return out;
+  });
+}
+
+export function warpRgbaFrames(
+  framesRgba: Uint8ClampedArray[],
+  width: number,
+  height: number,
+  transforms: SimilarityTransform[],
+): Uint8ClampedArray[] {
+  const f3 = warpRgbaToFloat3Rgb(framesRgba, width, height, transforms);
+  return f3.map((rgb) => {
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let p = 0; p < width * height; p++) {
+      const s = p * 3;
+      const d = p * 4;
+      out[d] = Math.min(255, Math.max(0, Math.round(rgb[s] * 255)));
+      out[d + 1] = Math.min(255, Math.max(0, Math.round(rgb[s + 1] * 255)));
+      out[d + 2] = Math.min(255, Math.max(0, Math.round(rgb[s + 2] * 255)));
+      out[d + 3] = 255;
     }
     return out;
   });
@@ -664,7 +901,6 @@ export function unwarpFloat3Frames(
 
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        // Inverse of W(p): x_stab = c + (1/s) * R(-theta) * (x_orig - c - t)
         const ox = x - cx - tx;
         const oy = y - cy - ty;
         let sx = cx + invS * (ox * cosT + oy * sinT);
@@ -707,7 +943,7 @@ export function unwarpFloat3Frames(
   });
 }
 
-// ---------- Coarse Regularized Non-Rigid Mesh Refinement (for flexing limbs/arms) ----------
+// ---------- Coarse Regularized Non-Rigid Mesh Refinement (Float32) ----------
 
 export interface NonRigidMeshGrid {
   cols: number;
@@ -722,12 +958,13 @@ function solve2x2(a00: number, a01: number, a11: number, b0: number, b1: number)
   return [(a11 * b0 - a01 * b1) / det, (a00 * b1 - a01 * b0) / det];
 }
 
-export function refineNonRigidRoiRgba(
-  roiFramesRgba: Uint8ClampedArray[],
+export function refineNonRigidRoiFloat3(
+  roiFramesF3: Float32Array[],
   rw: number,
   rh: number,
-): { refinedFrames: Uint8ClampedArray[]; meshes: NonRigidMeshGrid[] } {
-  const nFrames = roiFramesRgba.length;
+  refIdx = 0,
+): { refinedFrames: Float32Array[]; meshes: NonRigidMeshGrid[] } {
+  const nFrames = roiFramesF3.length;
   const cols = 5;
   const rows = 5;
   const emptyMesh: NonRigidMeshGrid = {
@@ -738,208 +975,212 @@ export function refineNonRigidRoiRgba(
   };
   if (nFrames <= 1 || rw < 24 || rh < 24) {
     return {
-      refinedFrames: roiFramesRgba.map((f) => new Uint8ClampedArray(f)),
+      refinedFrames: roiFramesF3.map((f) => new Float32Array(f)),
       meshes: Array.from({ length: nFrames }, () => emptyMesh),
     };
   }
 
-  const gray0 = rgbaToGray(roiFramesRgba[0], rw, rh);
+  const ref = Math.max(0, Math.min(nFrames - 1, Math.round(refIdx)));
+  const grayRef = float3RgbToGray255(roiFramesF3[ref], rw, rh);
   const patchRx = Math.max(6, Math.floor(rw / 6));
   const patchRy = Math.max(6, Math.floor(rh / 6));
 
-  // Precompute gradient of Frame 0 for patch IC-LK
   const gradX0 = new Float32Array(rw * rh);
   const gradY0 = new Float32Array(rw * rh);
   for (let y = 1; y < rh - 1; y++) {
     for (let x = 1; x < rw - 1; x++) {
       const idx = y * rw + x;
-      gradX0[idx] = 0.5 * (gray0[idx + 1] - gray0[idx - 1]);
-      gradY0[idx] = 0.5 * (gray0[idx + rw] - gray0[idx - rw]);
+      gradX0[idx] = 0.5 * (grayRef[idx + 1] - grayRef[idx - 1]);
+      gradY0[idx] = 0.5 * (grayRef[idx + rw] - grayRef[idx - rw]);
     }
   }
 
-  const meshes: NonRigidMeshGrid[] = [emptyMesh];
-  const refinedFrames: Uint8ClampedArray[] = [new Uint8ClampedArray(roiFramesRgba[0])];
+  const meshes: NonRigidMeshGrid[] = new Array(nFrames);
+  const refinedFrames: Float32Array[] = new Array(nFrames);
+  meshes[ref] = emptyMesh;
+  refinedFrames[ref] = new Float32Array(roiFramesF3[ref]);
 
-  let prevUx = new Float32Array(cols * rows);
-  let prevUy = new Float32Array(cols * rows);
+  const processDir = (indices: number[]) => {
+    let prevUx = new Float32Array(cols * rows);
+    let prevUy = new Float32Array(cols * rows);
 
-  for (let t = 1; t < nFrames; t++) {
-    const grayT = rgbaToGray(roiFramesRgba[t], rw, rh);
-    const ux = new Float32Array(prevUx);
-    const uy = new Float32Array(prevUy);
+    for (const t of indices) {
+      const grayT = float3RgbToGray255(roiFramesF3[t], rw, rh);
+      const ux = new Float32Array(prevUx);
+      const uy = new Float32Array(prevUy);
 
-    for (let gy = 0; gy < rows; gy++) {
-      const ny = Math.round((gy / (rows - 1)) * (rh - 1));
-      for (let gx = 0; gx < cols; gx++) {
-        const nx = Math.round((gx / (cols - 1)) * (rw - 1));
-        const nIdx = gy * cols + gx;
-
-        const xMin = Math.max(1, nx - patchRx);
-        const xMax = Math.min(rw - 2, nx + patchRx);
-        const yMin = Math.max(1, ny - patchRy);
-        const yMax = Math.min(rh - 2, ny + patchRy);
-
-        let curUx = ux[nIdx];
-        let curUy = uy[nIdx];
-
-        for (let iter = 0; iter < 5; iter++) {
-          let h00 = 0;
-          let h01 = 0;
-          let h11 = 0;
-          let b0 = 0;
-          let b1 = 0;
-          let sumDiff = 0;
-          let count = 0;
-
-          // First pass: illumination mean offset
-          for (let y = yMin; y <= yMax; y += 2) {
-            for (let x = xMin; x <= xMax; x += 2) {
-              const wx = x + curUx;
-              const wy = y + curUy;
-              if (wx < 0 || wx >= rw - 1.001 || wy < 0 || wy >= rh - 1.001) continue;
-              const x0 = Math.floor(wx);
-              const y0 = Math.floor(wy);
-              const fx = wx - x0;
-              const fy = wy - y0;
-              const o = y0 * rw + x0;
-              const val =
-                (1 - fx) * (1 - fy) * grayT[o] +
-                fx * (1 - fy) * grayT[o + 1] +
-                (1 - fx) * fy * grayT[o + rw] +
-                fx * fy * grayT[o + rw + 1];
-              sumDiff += val - gray0[y * rw + x];
-              count++;
-            }
-          }
-          if (count < 8) break;
-          const meanOff = sumDiff / count;
-
-          for (let y = yMin; y <= yMax; y += 2) {
-            for (let x = xMin; x <= xMax; x += 2) {
-              const wx = x + curUx;
-              const wy = y + curUy;
-              if (wx < 0 || wx >= rw - 1.001 || wy < 0 || wy >= rh - 1.001) continue;
-              const x0 = Math.floor(wx);
-              const y0 = Math.floor(wy);
-              const fx = wx - x0;
-              const fy = wy - y0;
-              const o = y0 * rw + x0;
-              const val =
-                (1 - fx) * (1 - fy) * grayT[o] +
-                fx * (1 - fy) * grayT[o + 1] +
-                (1 - fx) * fy * grayT[o + rw] +
-                fx * fy * grayT[o + rw + 1];
-              const idx = y * rw + x;
-              const ix = gradX0[idx];
-              const iy = gradY0[idx];
-              const err = val - gray0[idx] - meanOff;
-              h00 += ix * ix;
-              h01 += ix * iy;
-              h11 += iy * iy;
-              b0 += ix * err;
-              b1 += iy * err;
-            }
-          }
-
-          const step = solve2x2(h00 + 5.0, h01, h11 + 5.0, b0, b1);
-          if (!step) break;
-          curUx = Math.max(-8, Math.min(8, curUx - step[0]));
-          curUy = Math.max(-8, Math.min(8, curUy - step[1]));
-          if (Math.abs(step[0]) < 0.03 && Math.abs(step[1]) < 0.03) break;
-        }
-
-        ux[nIdx] = curUx;
-        uy[nIdx] = curUy;
-      }
-    }
-
-    // Two passes of spatial smoothing across the 5x5 control mesh so only smooth macro flex is compensated
-    for (let pass = 0; pass < 2; pass++) {
-      const sUx = new Float32Array(ux);
-      const sUy = new Float32Array(uy);
       for (let gy = 0; gy < rows; gy++) {
+        const ny = Math.round((gy / (rows - 1)) * (rh - 1));
         for (let gx = 0; gx < cols; gx++) {
-          let sumX = 0;
-          let sumY = 0;
-          let wSum = 0;
-          for (let dy = -1; dy <= 1; dy++) {
-            const ny = gy + dy;
-            if (ny < 0 || ny >= rows) continue;
-            for (let dx = -1; dx <= 1; dx++) {
-              const nx = gx + dx;
-              if (nx < 0 || nx >= cols) continue;
-              const w = dx === 0 && dy === 0 ? 4 : 1;
-              sumX += w * sUx[ny * cols + nx];
-              sumY += w * sUy[ny * cols + nx];
-              wSum += w;
+          const nx = Math.round((gx / (cols - 1)) * (rw - 1));
+          const nIdx = gy * cols + gx;
+
+          const xMin = Math.max(1, nx - patchRx);
+          const xMax = Math.min(rw - 2, nx + patchRx);
+          const yMin = Math.max(1, ny - patchRy);
+          const yMax = Math.min(rh - 2, ny + patchRy);
+
+          let curUx = ux[nIdx];
+          let curUy = uy[nIdx];
+
+          for (let iter = 0; iter < 5; iter++) {
+            let h00 = 0;
+            let h01 = 0;
+            let h11 = 0;
+            let b0 = 0;
+            let b1 = 0;
+            let sumDiff = 0;
+            let count = 0;
+
+            for (let y = yMin; y <= yMax; y += 2) {
+              for (let x = xMin; x <= xMax; x += 2) {
+                const wx = x + curUx;
+                const wy = y + curUy;
+                if (wx < 0 || wx >= rw - 1.001 || wy < 0 || wy >= rh - 1.001) continue;
+                const x0 = Math.floor(wx);
+                const y0 = Math.floor(wy);
+                const fx = wx - x0;
+                const fy = wy - y0;
+                const o = y0 * rw + x0;
+                const val =
+                  (1 - fx) * (1 - fy) * grayT[o] +
+                  fx * (1 - fy) * grayT[o + 1] +
+                  (1 - fx) * fy * grayT[o + rw] +
+                  fx * fy * grayT[o + rw + 1];
+                sumDiff += val - grayRef[y * rw + x];
+                count++;
+              }
             }
+            if (count < 8) break;
+            const meanOff = sumDiff / count;
+
+            for (let y = yMin; y <= yMax; y += 2) {
+              for (let x = xMin; x <= xMax; x += 2) {
+                const wx = x + curUx;
+                const wy = y + curUy;
+                if (wx < 0 || wx >= rw - 1.001 || wy < 0 || wy >= rh - 1.001) continue;
+                const x0 = Math.floor(wx);
+                const y0 = Math.floor(wy);
+                const fx = wx - x0;
+                const fy = wy - y0;
+                const o = y0 * rw + x0;
+                const val =
+                  (1 - fx) * (1 - fy) * grayT[o] +
+                  fx * (1 - fy) * grayT[o + 1] +
+                  (1 - fx) * fy * grayT[o + rw] +
+                  fx * fy * grayT[o + rw + 1];
+                const idx = y * rw + x;
+                const ix = gradX0[idx];
+                const iy = gradY0[idx];
+                const err = val - grayRef[idx] - meanOff;
+                h00 += ix * ix;
+                h01 += ix * iy;
+                h11 += iy * iy;
+                b0 += ix * err;
+                b1 += iy * err;
+              }
+            }
+
+            const step = solve2x2(h00 + 5.0, h01, h11 + 5.0, b0, b1);
+            if (!step) break;
+            curUx = Math.max(-8, Math.min(8, curUx - step[0]));
+            curUy = Math.max(-8, Math.min(8, curUy - step[1]));
+            if (Math.abs(step[0]) < 0.03 && Math.abs(step[1]) < 0.03) break;
           }
-          ux[gy * cols + gx] = sumX / wSum;
-          uy[gy * cols + gx] = sumY / wSum;
+
+          ux[nIdx] = curUx;
+          uy[nIdx] = curUy;
         }
       }
-    }
 
-    meshes.push({ cols, rows, ux, uy });
-    prevUx = ux;
-    prevUy = uy;
-
-    // Warp roiFramesRgba[t] using bilinearly interpolated 5x5 displacement mesh
-    const src = roiFramesRgba[t];
-    const warped = new Uint8ClampedArray(src.length);
-    for (let y = 0; y < rh; y++) {
-      const gyF = (y / Math.max(1, rh - 1)) * (rows - 1);
-      const gy0 = Math.min(rows - 2, Math.floor(gyF));
-      const gfy = gyF - gy0;
-      for (let x = 0; x < rw; x++) {
-        const gxF = (x / Math.max(1, rw - 1)) * (cols - 1);
-        const gx0 = Math.min(cols - 2, Math.floor(gxF));
-        const gfx = gxF - gx0;
-
-        const m00 = gy0 * cols + gx0;
-        const m10 = m00 + 1;
-        const m01 = m00 + cols;
-        const m11 = m01 + 1;
-        const mw00 = (1 - gfx) * (1 - gfy);
-        const mw10 = gfx * (1 - gfy);
-        const mw01 = (1 - gfx) * gfy;
-        const mw11 = gfx * gfy;
-
-        const dispX = mw00 * ux[m00] + mw10 * ux[m10] + mw01 * ux[m01] + mw11 * ux[m11];
-        const dispY = mw00 * uy[m00] + mw10 * uy[m10] + mw01 * uy[m01] + mw11 * uy[m11];
-
-        const wx = Math.min(rw - 1.0001, Math.max(0, x + dispX));
-        const wy = Math.min(rh - 1.0001, Math.max(0, y + dispY));
-        const x0 = Math.floor(wx);
-        const y0 = Math.floor(wy);
-        const x1 = Math.min(rw - 1, x0 + 1);
-        const y1 = Math.min(rh - 1, y0 + 1);
-        const fx = wx - x0;
-        const fy = wy - y0;
-        const w00 = (1 - fx) * (1 - fy);
-        const w10 = fx * (1 - fy);
-        const w01 = (1 - fx) * fy;
-        const w11 = fx * fy;
-
-        const o00 = (y0 * rw + x0) * 4;
-        const o10 = (y0 * rw + x1) * 4;
-        const o01 = (y1 * rw + x0) * 4;
-        const o11 = (y1 * rw + x1) * 4;
-        const dst = (y * rw + x) * 4;
-
-        warped[dst] = Math.round(w00 * src[o00] + w10 * src[o10] + w01 * src[o01] + w11 * src[o11]);
-        warped[dst + 1] = Math.round(
-          w00 * src[o00 + 1] + w10 * src[o10 + 1] + w01 * src[o01 + 1] + w11 * src[o11 + 1],
-        );
-        warped[dst + 2] = Math.round(
-          w00 * src[o00 + 2] + w10 * src[o10 + 2] + w01 * src[o01 + 2] + w11 * src[o11 + 2],
-        );
-        warped[dst + 3] = 255;
+      for (let pass = 0; pass < 2; pass++) {
+        const sUx = new Float32Array(ux);
+        const sUy = new Float32Array(uy);
+        for (let gy = 0; gy < rows; gy++) {
+          for (let gx = 0; gx < cols; gx++) {
+            let sumX = 0;
+            let sumY = 0;
+            let wSum = 0;
+            for (let dy = -1; dy <= 1; dy++) {
+              const ny = gy + dy;
+              if (ny < 0 || ny >= rows) continue;
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = gx + dx;
+                if (nx < 0 || nx >= cols) continue;
+                const w = dx === 0 && dy === 0 ? 4 : 1;
+                sumX += w * sUx[ny * cols + nx];
+                sumY += w * sUy[ny * cols + nx];
+                wSum += w;
+              }
+            }
+            ux[gy * cols + gx] = sumX / wSum;
+            uy[gy * cols + gx] = sumY / wSum;
+          }
+        }
       }
+
+      meshes[t] = { cols, rows, ux, uy };
+      prevUx = ux;
+      prevUy = uy;
+
+      const src = roiFramesF3[t];
+      const warped = new Float32Array(src.length);
+      for (let y = 0; y < rh; y++) {
+        const gyF = (y / Math.max(1, rh - 1)) * (rows - 1);
+        const gy0 = Math.min(rows - 2, Math.floor(gyF));
+        const gfy = gyF - gy0;
+        for (let x = 0; x < rw; x++) {
+          const gxF = (x / Math.max(1, rw - 1)) * (cols - 1);
+          const gx0 = Math.min(cols - 2, Math.floor(gxF));
+          const gfx = gxF - gx0;
+
+          const m00 = gy0 * cols + gx0;
+          const m10 = m00 + 1;
+          const m01 = m00 + cols;
+          const m11 = m01 + 1;
+          const mw00 = (1 - gfx) * (1 - gfy);
+          const mw10 = gfx * (1 - gfy);
+          const mw01 = (1 - gfx) * gfy;
+          const mw11 = gfx * gfy;
+
+          const dispX = mw00 * ux[m00] + mw10 * ux[m10] + mw01 * ux[m01] + mw11 * ux[m11];
+          const dispY = mw00 * uy[m00] + mw10 * uy[m10] + mw01 * uy[m01] + mw11 * uy[m11];
+
+          const wx = Math.min(rw - 1.0001, Math.max(0, x + dispX));
+          const wy = Math.min(rh - 1.0001, Math.max(0, y + dispY));
+          const x0 = Math.floor(wx);
+          const y0 = Math.floor(wy);
+          const x1 = Math.min(rw - 1, x0 + 1);
+          const y1 = Math.min(rh - 1, y0 + 1);
+          const fx = wx - x0;
+          const fy = wy - y0;
+          const w00 = (1 - fx) * (1 - fy);
+          const w10 = fx * (1 - fy);
+          const w01 = (1 - fx) * fy;
+          const w11 = fx * fy;
+
+          const o00 = (y0 * rw + x0) * 3;
+          const o10 = (y0 * rw + x1) * 3;
+          const o01 = (y1 * rw + x0) * 3;
+          const o11 = (y1 * rw + x1) * 3;
+          const dst = (y * rw + x) * 3;
+
+          warped[dst] = w00 * src[o00] + w10 * src[o10] + w01 * src[o01] + w11 * src[o11];
+          warped[dst + 1] = w00 * src[o00 + 1] + w10 * src[o10 + 1] + w01 * src[o01 + 1] + w11 * src[o11 + 1];
+          warped[dst + 2] = w00 * src[o00 + 2] + w10 * src[o10 + 2] + w01 * src[o01 + 2] + w11 * src[o11 + 2];
+        }
+      }
+      refinedFrames[t] = warped;
     }
-    refinedFrames.push(warped);
-  }
+  };
+
+  const forward: number[] = [];
+  for (let t = ref + 1; t < nFrames; t++) forward.push(t);
+  const backward: number[] = [];
+  for (let t = ref - 1; t >= 0; t--) backward.push(t);
+
+  processDir(forward);
+  processDir(backward);
 
   return { refinedFrames, meshes };
 }
@@ -951,7 +1192,7 @@ export function unwarpNonRigidFloat3Roi(
   meshes: NonRigidMeshGrid[],
 ): Float32Array[] {
   return deltaRoiF3.map((frame, t) => {
-    if (t === 0 || !meshes[t]) return new Float32Array(frame);
+    if (!meshes[t]) return new Float32Array(frame);
     const { cols, rows, ux, uy } = meshes[t];
     const out = new Float32Array(frame.length);
 
@@ -1006,6 +1247,61 @@ export function unwarpNonRigidFloat3Roi(
     }
     return out;
   });
+}
+
+export function computeMotionMseFloat3(
+  framesF3: Float32Array[],
+  width: number,
+  height: number,
+  cropMargin = 24,
+  roi: RoiRect = null,
+): number {
+  if (framesF3.length < 2) return 0;
+
+  let xMin: number;
+  let yMin: number;
+  let xMax: number;
+  let yMax: number;
+
+  if (roi) {
+    const padX = Math.max(2, Math.floor(roi[2] / 10));
+    const padY = Math.max(2, Math.floor(roi[3] / 10));
+    xMin = Math.max(0, roi[0] + padX);
+    yMin = Math.max(0, roi[1] + padY);
+    xMax = Math.min(width, roi[0] + roi[2] - padX);
+    yMax = Math.min(height, roi[1] + roi[3] - padY);
+    if (xMax <= xMin || yMax <= yMin) {
+      xMin = Math.max(0, roi[0]);
+      yMin = Math.max(0, roi[1]);
+      xMax = Math.min(width, roi[0] + roi[2]);
+      yMax = Math.min(height, roi[1] + roi[3]);
+    }
+  } else {
+    const m = Math.min(cropMargin, Math.max(0, Math.floor(Math.min(width, height) / 8)));
+    xMin = m;
+    yMin = m;
+    xMax = width - m;
+    yMax = height - m;
+  }
+
+  let totalSq = 0;
+  let count = 0;
+
+  for (let t = 1; t < framesF3.length; t++) {
+    const a = framesF3[t - 1];
+    const b = framesF3[t];
+    for (let y = yMin; y < yMax; y++) {
+      for (let x = xMin; x < xMax; x++) {
+        const o = (y * width + x) * 3;
+        const dr = (b[o] - a[o]) * 255;
+        const dg = (b[o + 1] - a[o + 1]) * 255;
+        const db = (b[o + 2] - a[o + 2]) * 255;
+        totalSq += dr * dr + dg * dg + db * db;
+        count += 3;
+      }
+    }
+  }
+  return count > 0 ? totalSq / count : 0;
 }
 
 export function computeMotionMseRgba(

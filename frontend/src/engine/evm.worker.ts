@@ -1,11 +1,16 @@
 /// <reference lib="webworker" />
 import type { EVMParams, JobMetrics } from '../api/client';
-import { runBrowserEvmPipeline } from './evm';
+import {
+  autoDetectDominantBand,
+  runBrowserEvmPipeline,
+  type StabilizationCache,
+} from './evm';
 import { generateSyntheticRgbaFrames } from './synthetic';
 
 export type WorkerRequest =
   | {
       type: 'run';
+      videoId: string;
       framesBuffers: ArrayBuffer[];
       width: number;
       height: number;
@@ -16,6 +21,17 @@ export type WorkerRequest =
   | {
       type: 'synthetic';
       signalType: 'color' | 'motion' | 'moving_arm';
+    }
+  | {
+      type: 'auto_detect';
+      framesBuffers: ArrayBuffer[];
+      width: number;
+      height: number;
+      fps: number;
+      roi: [number, number, number, number] | null;
+    }
+  | {
+      type: 'clear_cache';
     };
 
 export type WorkerResponse =
@@ -41,13 +57,27 @@ export type WorkerResponse =
       defaultRoi?: [number, number, number, number];
     }
   | {
+      type: 'auto_detect_done';
+      f_low: number;
+      f_high: number;
+      peak_freq_hz: number | null;
+      peak_bpm: number | null;
+    }
+  | {
       type: 'error';
       error: string;
     };
 
+let cachedStab: StabilizationCache | null = null;
+
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
+    if (msg.type === 'clear_cache') {
+      cachedStab = null;
+      return;
+    }
+
     if (msg.type === 'synthetic') {
       const res = generateSyntheticRgbaFrames({
         durationSec: 4.0,
@@ -73,8 +103,19 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
+    if (msg.type === 'auto_detect') {
+      const framesRgba = msg.framesBuffers.map((buf) => new Uint8ClampedArray(buf));
+      const det = autoDetectDominantBand(framesRgba, msg.width, msg.height, msg.fps, msg.roi);
+      const reply: WorkerResponse = {
+        type: 'auto_detect_done',
+        ...det,
+      };
+      self.postMessage(reply);
+      return;
+    }
+
     const framesRgba = msg.framesBuffers.map((buf) => new Uint8ClampedArray(buf));
-    const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
+    const { magnifiedFramesRgba, metrics, cache } = runBrowserEvmPipeline(
       framesRgba,
       msg.width,
       msg.height,
@@ -85,7 +126,10 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
         const prog: WorkerResponse = { type: 'progress', status, progress, message };
         self.postMessage(prog);
       },
+      cachedStab,
+      msg.videoId,
     );
+    cachedStab = cache;
 
     const magnifiedBuffers = magnifiedFramesRgba.map((u) => u.buffer as ArrayBuffer);
     const done: WorkerResponse = { type: 'done', magnifiedBuffers, metrics };

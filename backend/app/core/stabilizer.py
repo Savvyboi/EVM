@@ -7,6 +7,20 @@ from typing import Callable, Literal
 import cv2
 import numpy as np
 
+from app.core.temporal_filter import lowpass_trajectory_1d
+
+
+def _to_bgr_u8(frame_bgr: np.ndarray) -> np.ndarray:
+    """Ensure a uint8 [0, 255] BGR frame for feature detection and optical flow."""
+    if frame_bgr.dtype == np.uint8:
+        return frame_bgr
+    return np.clip(frame_bgr * 255.0, 0.0, 255.0).astype(np.uint8)
+
+
+def _frame_to_gray_u8(frame_bgr: np.ndarray) -> np.ndarray:
+    """Convert a uint8 [0, 255] or float32 [0, 1] BGR frame to uint8 grayscale."""
+    return cv2.cvtColor(_to_bgr_u8(frame_bgr), cv2.COLOR_BGR2GRAY)
+
 
 def _build_roi_mask(
     height: int,
@@ -119,34 +133,31 @@ def compute_transforms(
     roi: tuple[int, int, int, int] | None = None,
     method: Literal["lk_affine", "homography"] = "lk_affine",
     progress_cb: Callable[[float], None] | None = None,
+    ref_idx: int = 0,
 ) -> list[np.ndarray]:
-    """Compute per-frame 3x3 transforms mapping Frame t -> Frame 0 (stabilized) space.
+    """Compute per-frame 3x3 transforms mapping Frame t -> Frame ref_idx (stabilized) space.
 
-    Uses direct Frame 0 -> Frame t optical flow initialized from Frame t-1's predicted
-    point positions (eliminating accumulated drift), with forward-backward consistency
-    filtering and incremental fallback for extreme motion.
+    Uses direct Frame ref_idx -> Frame t optical flow initialized from the previous
+    tracked frame's predicted point positions (eliminating accumulated drift), with
+    forward-backward consistency filtering and incremental fallback for extreme motion.
     """
     n_frames = len(frames_bgr)
     if n_frames == 0:
         return []
 
-    transforms: list[np.ndarray] = [np.eye(3, dtype=np.float64)]
+    ref_idx = max(0, min(n_frames - 1, int(ref_idx)))
+    transforms: list[np.ndarray] = [np.eye(3, dtype=np.float64) for _ in range(n_frames)]
     if n_frames == 1:
         if progress_cb:
             progress_cb(1.0)
         return transforms
 
-    gray0 = cv2.cvtColor(frames_bgr[0], cv2.COLOR_BGR2GRAY)
-    ref_pts = _detect_features(gray0, roi=roi)
+    gray_ref = _frame_to_gray_u8(frames_bgr[ref_idx])
+    ref_pts = _detect_features(gray_ref, roi=roi)
     if ref_pts is None or len(ref_pts) < 4:
-        for t in range(1, n_frames):
-            transforms.append(np.eye(3, dtype=np.float64))
-            if progress_cb:
-                progress_cb((t + 1) / n_frames)
+        if progress_cb:
+            progress_cb(1.0)
         return transforms
-
-    curr_pts = ref_pts.copy()
-    prev_gray = gray0
 
     lk_params = dict(
         winSize=(21, 21),
@@ -154,104 +165,115 @@ def compute_transforms(
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
     )
 
-    for t in range(1, n_frames):
-        gray_t = cv2.cvtColor(frames_bgr[t], cv2.COLOR_BGR2GRAY)
-        M_t: np.ndarray | None = None
+    done_count = 1
+    if progress_cb:
+        progress_cb(done_count / n_frames)
 
-        # 1. Direct Frame 0 -> Frame t LK with initial flow guess from Frame t-1
-        p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(
-            gray0,
-            gray_t,
-            ref_pts,
-            curr_pts.copy(),
-            flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
-            **lk_params,
-        )
-        if p1 is not None and st_fwd is not None:
-            p0_back, st_back, _ = cv2.calcOpticalFlowPyrLK(
+    for indices in (range(ref_idx + 1, n_frames), range(ref_idx - 1, -1, -1)):
+        curr_pts = ref_pts.copy()
+        prev_gray = gray_ref
+        prev_M = np.eye(3, dtype=np.float64)
+
+        for t in indices:
+            gray_t = _frame_to_gray_u8(frames_bgr[t])
+            M_t: np.ndarray | None = None
+
+            # 1. Direct Frame ref_idx -> Frame t LK with initial flow guess from previous frame
+            p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(
+                gray_ref,
                 gray_t,
-                gray0,
-                p1,
-                ref_pts.copy(),
+                ref_pts,
+                curr_pts.copy(),
                 flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
                 **lk_params,
             )
-            if p0_back is not None and st_back is not None:
-                fb_err = np.linalg.norm(
-                    p0_back.reshape(-1, 2) - ref_pts.reshape(-1, 2), axis=1
+            if p1 is not None and st_fwd is not None:
+                p0_back, st_back, _ = cv2.calcOpticalFlowPyrLK(
+                    gray_t,
+                    gray_ref,
+                    p1,
+                    ref_pts.copy(),
+                    flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                    **lk_params,
                 )
-                good = (st_fwd.ravel() == 1) & (st_back.ravel() == 1) & (fb_err < 1.5)
-                if int(np.sum(good)) >= 6:
-                    src = p1.reshape(-1, 2)[good]
-                    dst = ref_pts.reshape(-1, 2)[good]
-                    M_t = _estimate_matrix(src, dst, method=method)
+                if p0_back is not None and st_back is not None:
+                    fb_err = np.linalg.norm(
+                        p0_back.reshape(-1, 2) - ref_pts.reshape(-1, 2), axis=1
+                    )
+                    good = (st_fwd.ravel() == 1) & (st_back.ravel() == 1) & (fb_err < 1.5)
+                    if int(np.sum(good)) >= 6:
+                        src = p1.reshape(-1, 2)[good]
+                        dst = ref_pts.reshape(-1, 2)[good]
+                        M_t = _estimate_matrix(src, dst, method=method)
 
-        # 2. Fallback: incremental Frame t-1 -> Frame t composed with M_{t-1}
-        if M_t is None:
-            inc_mask: np.ndarray | None = None
-            if roi is not None:
-                rx, ry, rw, rh = roi
-                corners0 = np.array(
-                    [[[rx, ry], [rx + rw, ry], [rx + rw, ry + rh], [rx, ry + rh]]],
-                    dtype=np.float32,
-                )
-                try:
-                    inv_prev = np.linalg.inv(transforms[-1])
-                    warped_corners = cv2.perspectiveTransform(corners0, inv_prev)[0]
-                    poly = np.rint(warped_corners).astype(np.int32)
-                    inc_mask = np.zeros(prev_gray.shape[:2], dtype=np.uint8)
-                    cv2.fillConvexPoly(inc_mask, poly, 255)
-                    if np.count_nonzero(inc_mask) == 0:
+            # 2. Fallback: incremental prev -> t composed with prev_M
+            if M_t is None:
+                inc_mask: np.ndarray | None = None
+                if roi is not None:
+                    rx, ry, rw, rh = roi
+                    corners_ref = np.array(
+                        [[[rx, ry], [rx + rw, ry], [rx + rw, ry + rh], [rx, ry + rh]]],
+                        dtype=np.float32,
+                    )
+                    try:
+                        inv_prev = np.linalg.inv(prev_M)
+                        warped_corners = cv2.perspectiveTransform(corners_ref, inv_prev)[0]
+                        poly = np.rint(warped_corners).astype(np.int32)
+                        inc_mask = np.zeros(prev_gray.shape[:2], dtype=np.uint8)
+                        cv2.fillConvexPoly(inc_mask, poly, 255)
+                        if np.count_nonzero(inc_mask) == 0:
+                            inc_mask = None
+                    except np.linalg.LinAlgError:
                         inc_mask = None
-                except np.linalg.LinAlgError:
-                    inc_mask = None
 
-            inc_pts = cv2.goodFeaturesToTrack(
-                prev_gray,
-                maxCorners=250,
-                qualityLevel=0.01,
-                minDistance=10,
-                blockSize=7,
-                mask=inc_mask,
-            )
-            if (inc_pts is None or len(inc_pts) < 6) and inc_mask is not None:
                 inc_pts = cv2.goodFeaturesToTrack(
                     prev_gray,
                     maxCorners=250,
-                    qualityLevel=0.001,
-                    minDistance=5,
-                    blockSize=5,
+                    qualityLevel=0.01,
+                    minDistance=10,
+                    blockSize=7,
                     mask=inc_mask,
                 )
-            if inc_pts is not None and len(inc_pts) >= 6:
-                p_next, st_inc, _ = cv2.calcOpticalFlowPyrLK(
-                    prev_gray, gray_t, inc_pts, None, **lk_params
-                )
-                if p_next is not None and st_inc is not None:
-                    good_inc = st_inc.ravel() == 1
-                    if int(np.sum(good_inc)) >= 6:
-                        M_step = _estimate_matrix(
-                            p_next.reshape(-1, 2)[good_inc],
-                            inc_pts.reshape(-1, 2)[good_inc],
-                            method=method,
-                        )
-                        if M_step is not None:
-                            M_t = transforms[-1] @ M_step
+                if (inc_pts is None or len(inc_pts) < 6) and inc_mask is not None:
+                    inc_pts = cv2.goodFeaturesToTrack(
+                        prev_gray,
+                        maxCorners=250,
+                        qualityLevel=0.001,
+                        minDistance=5,
+                        blockSize=5,
+                        mask=inc_mask,
+                    )
+                if inc_pts is not None and len(inc_pts) >= 6:
+                    p_next, st_inc, _ = cv2.calcOpticalFlowPyrLK(
+                        prev_gray, gray_t, inc_pts, None, **lk_params
+                    )
+                    if p_next is not None and st_inc is not None:
+                        good_inc = st_inc.ravel() == 1
+                        if int(np.sum(good_inc)) >= 6:
+                            M_step = _estimate_matrix(
+                                p_next.reshape(-1, 2)[good_inc],
+                                inc_pts.reshape(-1, 2)[good_inc],
+                                method=method,
+                            )
+                            if M_step is not None:
+                                M_t = prev_M @ M_step
 
-        # 3. Last-resort fallback: reuse previous frame transform
-        if M_t is None:
-            M_t = transforms[-1].copy()
+            # 3. Last-resort fallback: reuse previous frame transform
+            if M_t is None:
+                M_t = prev_M.copy()
 
-        transforms.append(M_t)
-        try:
-            M_inv = np.linalg.inv(M_t)
-            curr_pts = cv2.perspectiveTransform(ref_pts, M_inv).astype(np.float32)
-        except np.linalg.LinAlgError:
-            curr_pts = ref_pts.copy()
+            transforms[t] = M_t
+            prev_M = M_t
+            try:
+                M_inv = np.linalg.inv(M_t)
+                curr_pts = cv2.perspectiveTransform(ref_pts, M_inv).astype(np.float32)
+            except np.linalg.LinAlgError:
+                curr_pts = ref_pts.copy()
 
-        prev_gray = gray_t
-        if progress_cb:
-            progress_cb((t + 1) / n_frames)
+            prev_gray = gray_t
+            done_count += 1
+            if progress_cb:
+                progress_cb(done_count / n_frames)
 
     return transforms
 
@@ -261,6 +283,7 @@ def warp_frames(
     transforms: list[np.ndarray],
     border_mode: int = cv2.BORDER_REPLICATE,
     border_value: float | tuple[float, ...] = 0.0,
+    clip_01: bool | None = None,
 ) -> np.ndarray:
     """Warp frames using per-frame 3x3 transformation matrices."""
     if len(frames) != len(transforms):
@@ -269,6 +292,13 @@ def warp_frames(
         )
     if len(frames) == 0:
         return frames.copy()
+
+    should_clip = False
+    if frames.dtype == np.float32:
+        if clip_01 is True:
+            should_clip = True
+        elif clip_01 is None:
+            should_clip = float(np.min(frames)) >= 0.0 and float(np.max(frames)) <= 1.0
 
     _, h, w = frames.shape[:3]
     out = np.empty_like(frames)
@@ -280,7 +310,7 @@ def warp_frames(
 
     for t, M in enumerate(transforms):
         if np.allclose(M[2], [0.0, 0.0, 1.0], atol=1e-6):
-            out[t] = cv2.warpAffine(
+            warped = cv2.warpAffine(
                 frames[t],
                 M[:2].astype(np.float64),
                 (w, h),
@@ -289,7 +319,7 @@ def warp_frames(
                 borderValue=bval,
             )
         else:
-            out[t] = cv2.warpPerspective(
+            warped = cv2.warpPerspective(
                 frames[t],
                 M.astype(np.float64),
                 (w, h),
@@ -297,6 +327,9 @@ def warp_frames(
                 borderMode=border_mode,
                 borderValue=bval,
             )
+        if should_clip:
+            np.clip(warped, 0.0, 1.0, out=warped)
+        out[t] = warped
     return out
 
 
@@ -313,6 +346,7 @@ def unwarp_frames(
         inv_transforms,
         border_mode=border_mode,
         border_value=border_value,
+        clip_01=False,
     )
 
 
@@ -343,6 +377,8 @@ def compute_motion_mse(
         m = min(crop_margin, max(0, min(h, w) // 8))
         interior = frames_bgr[:, m : h - m, m : w - m].astype(np.float32)
     diffs = interior[1:] - interior[:-1]
+    if frames_bgr.dtype != np.uint8:
+        diffs = diffs * np.float32(255.0)
     return float(np.mean(diffs * diffs))
 
 
@@ -472,21 +508,24 @@ def compute_object_transforms(
     frames_bgr: np.ndarray,
     roi: tuple[int, int, int, int],
     progress_cb: Callable[[float], None] | None = None,
+    ref_idx: int = 0,
 ) -> tuple[list[np.ndarray], list[list[float]]]:
     """Track an independently moving object inside ROI using 4-DOF similarity + anchor refinement.
 
     Returns:
-        Tuple of (transforms, tracked_boxes) where transforms[t] maps Frame t -> Frame 0,
+        Tuple of (transforms, tracked_boxes) where transforms[t] maps Frame t -> Frame ref_idx,
         and tracked_boxes[t] is [cx, cy, w, h, angle_rad] in Frame t coordinates.
     """
     n_frames = len(frames_bgr)
     if n_frames == 0:
         return [], []
 
+    ref_idx = max(0, min(n_frames - 1, int(ref_idx)))
     _, h, w = frames_bgr.shape[:3]
     rx, ry, rw, rh = _clamp_roi(roi, w, h)
-    transforms: list[np.ndarray] = [np.eye(3, dtype=np.float64)]
-    tracked_boxes: list[list[float]] = [_box_from_transform(transforms[0], rx, ry, rw, rh)]
+    transforms: list[np.ndarray] = [np.eye(3, dtype=np.float64) for _ in range(n_frames)]
+    ref_box = _box_from_transform(transforms[ref_idx], rx, ry, rw, rh)
+    tracked_boxes: list[list[float]] = [list(ref_box) for _ in range(n_frames)]
 
     if n_frames == 1:
         if progress_cb:
@@ -494,19 +533,16 @@ def compute_object_transforms(
         return transforms, tracked_boxes
 
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    gray0 = clahe.apply(cv2.cvtColor(frames_bgr[0], cv2.COLOR_BGR2GRAY))
-    fg_mask0 = _build_foreground_roi_mask(frames_bgr[0], (rx, ry, rw, rh))
-    pts0 = _detect_object_features(gray0, fg_mask0)
+    gray_ref = clahe.apply(_frame_to_gray_u8(frames_bgr[ref_idx]))
+    fg_mask_ref = _build_foreground_roi_mask(_to_bgr_u8(frames_bgr[ref_idx]), (rx, ry, rw, rh))
+    pts_ref = _detect_object_features(gray_ref, fg_mask_ref)
 
-    if pts0 is None or len(pts0) < 4:
-        for t in range(1, n_frames):
-            transforms.append(np.eye(3, dtype=np.float64))
-            tracked_boxes.append(_box_from_transform(transforms[-1], rx, ry, rw, rh))
-            if progress_cb:
-                progress_cb((t + 1) / n_frames)
+    if pts_ref is None or len(pts_ref) < 4:
+        if progress_cb:
+            progress_cb(1.0)
         return transforms, tracked_boxes
 
-    corners0 = np.array(
+    corners_ref = np.array(
         [[[rx, ry], [rx + rw, ry], [rx + rw, ry + rh], [rx, ry + rh]]],
         dtype=np.float32,
     )
@@ -516,215 +552,297 @@ def compute_object_transforms(
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
     )
 
-    prev_gray = gray0
-    active_pts = pts0.copy()
-    initial_count = len(pts0)
+    initial_count = len(pts_ref)
+    done_count = 1
+    if progress_cb:
+        progress_cb(done_count / n_frames)
 
-    anchor_gray = gray0
-    anchor_pts = pts0.copy()
-    M_anchor = np.eye(3, dtype=np.float64)
-    prev_clean_gray = gray0
-    prev_clean_mask = fg_mask0
-    anchor_fail_streak = 0
+    for indices in (range(ref_idx + 1, n_frames), range(ref_idx - 1, -1, -1)):
+        prev_gray = gray_ref
+        active_pts = pts_ref.copy()
+        prev_M = np.eye(3, dtype=np.float64)
 
-    for t in range(1, n_frames):
-        gray_t = clahe.apply(cv2.cvtColor(frames_bgr[t], cv2.COLOR_BGR2GRAY))
-        M_t: np.ndarray | None = None
-        next_pts = active_pts
+        anchor_gray = gray_ref
+        anchor_pts = pts_ref.copy()
+        M_anchor = np.eye(3, dtype=np.float64)
+        prev_clean_gray = gray_ref
+        prev_clean_mask = fg_mask_ref
+        prev_clean_M = np.eye(3, dtype=np.float64)
+        anchor_fail_streak = 0
 
-        # 1. Frame-to-frame (t-1 -> t) similarity tracking with FB check < 1.8 px
-        if len(active_pts) >= 4:
-            p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(
-                prev_gray, gray_t, active_pts, None, **lk_params
-            )
-            if p1 is not None and st_fwd is not None:
-                p0_back, st_back, _ = cv2.calcOpticalFlowPyrLK(
-                    gray_t, prev_gray, p1, None, **lk_params
+        for t in indices:
+            gray_t = clahe.apply(_frame_to_gray_u8(frames_bgr[t]))
+            M_t: np.ndarray | None = None
+            next_pts = active_pts
+            step_ok = False
+
+            # 1. Frame-to-frame similarity tracking with FB check < 1.8 px
+            if len(active_pts) >= 4:
+                p1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(
+                    prev_gray, gray_t, active_pts, None, **lk_params
                 )
-                if p0_back is not None and st_back is not None:
-                    fb_err = np.linalg.norm(
-                        p0_back.reshape(-1, 2) - active_pts.reshape(-1, 2), axis=1
+                if p1 is not None and st_fwd is not None:
+                    p0_back, st_back, _ = cv2.calcOpticalFlowPyrLK(
+                        gray_t, prev_gray, p1, None, **lk_params
                     )
-                    good = (st_fwd.ravel() == 1) & (st_back.ravel() == 1) & (fb_err < 1.8)
-                    if int(np.sum(good)) >= 4:
-                        src = p1.reshape(-1, 2)[good]
-                        dst = active_pts.reshape(-1, 2)[good]
-                        M_step, _ = _estimate_similarity(src, dst, ransac_thresh=2.0)
-                        if M_step is not None:
-                            step_scale = float(np.sqrt(np.linalg.det(M_step[:2, :2])))
-                            step_shift = float(np.hypot(M_step[0, 2], M_step[1, 2]))
-                            if 0.80 <= step_scale <= 1.25 and step_shift <= max(rw, rh) * 0.75:
-                                M_t = transforms[-1] @ M_step
-                                next_pts = p1.reshape(-1, 1, 2)[good].astype(np.float32)
+                    if p0_back is not None and st_back is not None:
+                        fb_err = np.linalg.norm(
+                            p0_back.reshape(-1, 2) - active_pts.reshape(-1, 2), axis=1
+                        )
+                        good = (st_fwd.ravel() == 1) & (st_back.ravel() == 1) & (fb_err < 1.8)
+                        if int(np.sum(good)) >= 4:
+                            src = p1.reshape(-1, 2)[good]
+                            dst = active_pts.reshape(-1, 2)[good]
+                            M_step, _ = _estimate_similarity(src, dst, ransac_thresh=2.0)
+                            if M_step is not None:
+                                step_scale = float(np.sqrt(np.linalg.det(M_step[:2, :2])))
+                                step_shift = float(np.hypot(M_step[0, 2], M_step[1, 2]))
+                                if 0.80 <= step_scale <= 1.25 and step_shift <= max(rw, rh) * 0.75:
+                                    M_t = prev_M @ M_step
+                                    next_pts = p1.reshape(-1, 1, 2)[good].astype(np.float32)
+                                    step_ok = True
 
-        if M_t is None:
-            M_t = transforms[-1].copy()
+            if M_t is None:
+                M_t = prev_M.copy()
 
-        # 2. Refine against the last clean anchor when residual alignment error is small
-        anchor_refined = False
-        if len(anchor_pts) >= 6:
-            try:
-                M_to_anchor = np.linalg.inv(M_anchor) @ M_t
-                warped_to_anchor = cv2.warpAffine(
-                    gray_t,
-                    M_to_anchor[:2].astype(np.float64),
-                    (w, h),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_REPLICATE,
-                )
-                p1_a, st_fa, _ = cv2.calcOpticalFlowPyrLK(
-                    anchor_gray, warped_to_anchor, anchor_pts, None, **lk_params
-                )
-                if p1_a is not None and st_fa is not None:
-                    p0_a, st_ba, _ = cv2.calcOpticalFlowPyrLK(
-                        warped_to_anchor, anchor_gray, p1_a, None, **lk_params
+            # 2. Refine against the last clean anchor when residual alignment error is small
+            anchor_refined = False
+            if len(anchor_pts) >= 6:
+                try:
+                    M_to_anchor = np.linalg.inv(M_anchor) @ M_t
+                    warped_to_anchor = cv2.warpAffine(
+                        gray_t,
+                        M_to_anchor[:2].astype(np.float64),
+                        (w, h),
+                        flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE,
                     )
-                    if p0_a is not None and st_ba is not None:
-                        fb_a = np.linalg.norm(
-                            p0_a.reshape(-1, 2) - anchor_pts.reshape(-1, 2), axis=1
+                    p1_a, st_fa, _ = cv2.calcOpticalFlowPyrLK(
+                        anchor_gray, warped_to_anchor, anchor_pts, None, **lk_params
+                    )
+                    if p1_a is not None and st_fa is not None:
+                        p0_a, st_ba, _ = cv2.calcOpticalFlowPyrLK(
+                            warped_to_anchor, anchor_gray, p1_a, None, **lk_params
                         )
-                        good_a = (
-                            (st_fa.ravel() == 1) & (st_ba.ravel() == 1) & (fb_a < 1.8)
-                        )
-                        if int(np.sum(good_a)) >= max(6, len(anchor_pts) // 3):
-                            src_a = p1_a.reshape(-1, 2)[good_a]
-                            dst_a = anchor_pts.reshape(-1, 2)[good_a]
-                            med_disp = float(np.median(np.linalg.norm(src_a - dst_a, axis=1)))
-                            M_res, inliers_a = _estimate_similarity(
-                                src_a, dst_a, ransac_thresh=1.5
+                        if p0_a is not None and st_ba is not None:
+                            fb_a = np.linalg.norm(
+                                p0_a.reshape(-1, 2) - anchor_pts.reshape(-1, 2), axis=1
                             )
-                            if (
-                                M_res is not None
-                                and inliers_a is not None
-                                and med_disp < 5.0
-                                and int(np.sum(inliers_a)) >= 6
-                            ):
-                                res_scale = float(np.sqrt(np.linalg.det(M_res[:2, :2])))
-                                res_rot = float(abs(np.arctan2(M_res[1, 0], M_res[0, 0])))
-                                inl_mask = inliers_a.ravel().astype(bool)
-                                src_h = np.concatenate(
-                                    [src_a[inl_mask], np.ones((int(np.sum(inl_mask)), 1))],
-                                    axis=1,
-                                )
-                                proj = (M_res[:2] @ src_h.T).T
-                                mean_err = float(
-                                    np.mean(np.linalg.norm(proj - dst_a[inl_mask], axis=1))
+                            good_a = (
+                                (st_fa.ravel() == 1) & (st_ba.ravel() == 1) & (fb_a < 1.8)
+                            )
+                            if int(np.sum(good_a)) >= max(6, len(anchor_pts) // 3):
+                                src_a = p1_a.reshape(-1, 2)[good_a]
+                                dst_a = anchor_pts.reshape(-1, 2)[good_a]
+                                med_disp = float(np.median(np.linalg.norm(src_a - dst_a, axis=1)))
+                                M_res, inliers_a = _estimate_similarity(
+                                    src_a, dst_a, ransac_thresh=1.5
                                 )
                                 if (
-                                    0.92 <= res_scale <= 1.08
-                                    and res_rot < 0.12
-                                    and mean_err < 1.2
+                                    M_res is not None
+                                    and inliers_a is not None
+                                    and med_disp < 5.0
+                                    and int(np.sum(inliers_a)) >= 6
                                 ):
-                                    M_t = M_anchor @ M_res @ M_to_anchor
-                                    anchor_refined = True
+                                    res_scale = float(np.sqrt(np.linalg.det(M_res[:2, :2])))
+                                    res_rot = float(abs(np.arctan2(M_res[1, 0], M_res[0, 0])))
+                                    inl_mask = inliers_a.ravel().astype(bool)
+                                    src_h = np.concatenate(
+                                        [src_a[inl_mask], np.ones((int(np.sum(inl_mask)), 1))],
+                                        axis=1,
+                                    )
+                                    proj = (M_res[:2] @ src_h.T).T
+                                    mean_err = float(
+                                        np.mean(np.linalg.norm(proj - dst_a[inl_mask], axis=1))
+                                    )
+                                    if (
+                                        0.92 <= res_scale <= 1.08
+                                        and res_rot < 0.12
+                                        and mean_err < 1.2
+                                    ):
+                                        M_t = M_anchor @ M_res @ M_to_anchor
+                                        anchor_refined = True
+                except np.linalg.LinAlgError:
+                    pass
+
+            # 3. Warp foreground ROI mask into Frame t and replenish features if needed
+            try:
+                M_inv = np.linalg.inv(M_t)
             except np.linalg.LinAlgError:
-                pass
+                M_inv = np.eye(3, dtype=np.float64)
 
-        # 3. Warp foreground ROI mask into Frame t and replenish features if needed
-        try:
-            M_inv = np.linalg.inv(M_t)
-        except np.linalg.LinAlgError:
-            M_inv = np.eye(3, dtype=np.float64)
-
-        warped_fg = cv2.warpAffine(
-            fg_mask0,
-            M_inv[:2].astype(np.float64),
-            (w, h),
-            flags=cv2.INTER_NEAREST,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
-        warped_corners = cv2.perspectiveTransform(corners0, M_inv)[0]
-        poly_mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.fillConvexPoly(poly_mask, np.rint(warped_corners).astype(np.int32), 255)
-        fg_mask_t = cv2.bitwise_and(warped_fg, poly_mask)
-
-        # Keep only active points strictly inside the tracked foreground ROI
-        if len(next_pts) > 0:
-            coords = np.rint(next_pts.reshape(-1, 2)).astype(np.int32)
-            in_bounds = (
-                (coords[:, 0] >= 0)
-                & (coords[:, 0] < w)
-                & (coords[:, 1] >= 0)
-                & (coords[:, 1] < h)
+            warped_fg = cv2.warpAffine(
+                fg_mask_ref,
+                M_inv[:2].astype(np.float64),
+                (w, h),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
             )
-            valid_idx = np.zeros(len(coords), dtype=bool)
-            valid_idx[in_bounds] = (
-                fg_mask_t[coords[in_bounds, 1], coords[in_bounds, 0]] > 0
+            warped_corners = cv2.perspectiveTransform(corners_ref, M_inv)[0]
+            poly_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(poly_mask, np.rint(warped_corners).astype(np.int32), 255)
+            fg_mask_t = cv2.bitwise_and(warped_fg, poly_mask)
+
+            # Keep only active points strictly inside the tracked foreground ROI
+            if len(next_pts) > 0:
+                coords = np.rint(next_pts.reshape(-1, 2)).astype(np.int32)
+                in_bounds = (
+                    (coords[:, 0] >= 0)
+                    & (coords[:, 0] < w)
+                    & (coords[:, 1] >= 0)
+                    & (coords[:, 1] < h)
+                )
+                valid_idx = np.zeros(len(coords), dtype=bool)
+                valid_idx[in_bounds] = (
+                    fg_mask_t[coords[in_bounds, 1], coords[in_bounds, 0]] > 0
+                )
+                next_pts = next_pts[valid_idx]
+
+            # Replenish Shi-Tomasi features inside fg_mask_t when < 40% of initial count remain
+            if len(next_pts) < max(8, int(np.ceil(0.4 * initial_count))):
+                fresh = _detect_object_features(gray_t, fg_mask_t)
+                if fresh is not None and len(fresh) > 0:
+                    if len(next_pts) == 0:
+                        next_pts = fresh
+                    else:
+                        existing_xy = next_pts.reshape(-1, 2)
+                        fresh_xy = fresh.reshape(-1, 2)
+                        dists = np.linalg.norm(
+                            fresh_xy[:, None, :] - existing_xy[None, :, :], axis=-1
+                        )
+                        keep_new = np.min(dists, axis=1) >= 4.0
+                        if np.any(keep_new):
+                            next_pts = np.concatenate([next_pts, fresh[keep_new]], axis=0)
+
+            if anchor_refined:
+                anchor_fail_streak = 0
+            else:
+                anchor_fail_streak += 1
+                if anchor_fail_streak >= 3 and np.count_nonzero(prev_clean_mask) > 0:
+                    cand_pts = _detect_object_features(prev_clean_gray, prev_clean_mask)
+                    if cand_pts is not None and len(cand_pts) >= 8:
+                        anchor_gray = prev_clean_gray
+                        anchor_pts = cand_pts
+                        M_anchor = prev_clean_M.copy()
+                        anchor_fail_streak = 0
+
+            transforms[t] = M_t
+            tracked_boxes[t] = _box_from_transform(M_t, rx, ry, rw, rh)
+
+            tracked_clean = (
+                (step_ok or anchor_refined)
+                and np.count_nonzero(fg_mask_t) > 0
+                and len(next_pts) >= 4
             )
-            next_pts = next_pts[valid_idx]
+            if tracked_clean:
+                prev_clean_gray = gray_t
+                prev_clean_mask = fg_mask_t
+                prev_clean_M = M_t.copy()
 
-        # Replenish Shi-Tomasi features inside fg_mask_t when < 40% of initial count remain
-        if len(next_pts) < max(8, int(np.ceil(0.4 * initial_count))):
-            fresh = _detect_object_features(gray_t, fg_mask_t)
-            if fresh is not None and len(fresh) > 0:
-                if len(next_pts) == 0:
-                    next_pts = fresh
-                else:
-                    existing_xy = next_pts.reshape(-1, 2)
-                    fresh_xy = fresh.reshape(-1, 2)
-                    dists = np.linalg.norm(
-                        fresh_xy[:, None, :] - existing_xy[None, :, :], axis=-1
-                    )
-                    keep_new = np.min(dists, axis=1) >= 4.0
-                    if np.any(keep_new):
-                        next_pts = np.concatenate([next_pts, fresh[keep_new]], axis=0)
-
-        if anchor_refined:
-            anchor_fail_streak = 0
-        else:
-            anchor_fail_streak += 1
-            if anchor_fail_streak >= 3 and len(prev_clean_mask) > 0:
-                cand_pts = _detect_object_features(prev_clean_gray, prev_clean_mask)
-                if cand_pts is not None and len(cand_pts) >= 8:
-                    anchor_gray = prev_clean_gray
-                    anchor_pts = cand_pts
-                    M_anchor = transforms[-1].copy()
-                    anchor_fail_streak = 0
-
-        transforms.append(M_t)
-        tracked_boxes.append(_box_from_transform(M_t, rx, ry, rw, rh))
-
-        prev_gray = gray_t
-        active_pts = next_pts
-        prev_clean_gray = gray_t
-        prev_clean_mask = fg_mask_t
-        if progress_cb:
-            progress_cb((t + 1) / n_frames)
+            prev_M = M_t
+            prev_gray = gray_t
+            active_pts = next_pts
+            done_count += 1
+            if progress_cb:
+                progress_cb(done_count / n_frames)
 
     return transforms, tracked_boxes
+
+
+def smooth_transforms_band_split(
+    transforms: list[np.ndarray],
+    fps: float,
+    f_low: float,
+    pivot: tuple[float, float],
+) -> list[np.ndarray]:
+    """Low-pass filter transforms below f_low so slow macro motion is stabilized while rigid tremors stay."""
+    n = len(transforms)
+    if n == 0:
+        return []
+
+    px, py = float(pivot[0]), float(pivot[1])
+    pivot_vec = np.array([px, py], dtype=np.float64)
+
+    tx = np.empty(n, dtype=np.float64)
+    ty = np.empty(n, dtype=np.float64)
+    thetas = np.empty(n, dtype=np.float64)
+    scales = np.empty(n, dtype=np.float64)
+
+    for t, M in enumerate(transforms):
+        R_s = M[:2, :2].astype(np.float64)
+        scale = float(np.hypot(R_s[0, 0], R_s[1, 0]))
+        theta = float(np.arctan2(R_s[1, 0], R_s[0, 0]))
+        pivot_t = R_s @ pivot_vec + M[:2, 2].astype(np.float64) - pivot_vec
+        tx[t] = pivot_t[0]
+        ty[t] = pivot_t[1]
+        thetas[t] = theta
+        scales[t] = scale
+
+    unwrapped_theta = np.unwrap(thetas)
+    log_scales = np.log(np.maximum(scales, 1e-4))
+    f_cut = min(0.65 * float(f_low), 0.45 * 0.5 * float(fps))
+
+    tx_s = lowpass_trajectory_1d(tx, fps=fps, f_cut=f_cut)
+    ty_s = lowpass_trajectory_1d(ty, fps=fps, f_cut=f_cut)
+    theta_s = lowpass_trajectory_1d(unwrapped_theta, fps=fps, f_cut=f_cut)
+    log_scale_s = lowpass_trajectory_1d(log_scales, fps=fps, f_cut=f_cut)
+
+    smoothed: list[np.ndarray] = []
+    for t in range(n):
+        s = float(np.exp(log_scale_s[t]))
+        c = s * float(np.cos(theta_s[t]))
+        sn = s * float(np.sin(theta_s[t]))
+        M_s = np.eye(3, dtype=np.float64)
+        M_s[0, 0] = c
+        M_s[0, 1] = -sn
+        M_s[1, 0] = sn
+        M_s[1, 1] = c
+        M_s[0, 2] = px + tx_s[t] - (c * px - sn * py)
+        M_s[1, 2] = py + ty_s[t] - (sn * px + c * py)
+        smoothed.append(M_s)
+    return smoothed
 
 
 def refine_non_rigid_roi(
     stab_roi_bgr: np.ndarray,
     progress_cb: Callable[[float], None] | None = None,
+    ref_idx: int = 0,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Remove residual macroscopic non-rigid bending/flexing inside a stabilized ROI."""
     n_frames = len(stab_roi_bgr)
     if n_frames == 0:
         return stab_roi_bgr.copy(), []
 
+    ref_idx = max(0, min(n_frames - 1, int(ref_idx)))
     _, h, w = stab_roi_bgr.shape[:3]
-    flows: list[np.ndarray] = [np.zeros((h, w, 2), dtype=np.float32)]
+    flows: list[np.ndarray] = [np.zeros((h, w, 2), dtype=np.float32) for _ in range(n_frames)]
     refined = np.empty_like(stab_roi_bgr)
-    refined[0] = stab_roi_bgr[0]
+    refined[ref_idx] = stab_roi_bgr[ref_idx]
 
     if n_frames == 1:
         if progress_cb:
             progress_cb(1.0)
         return refined, flows
 
+    is_f32 = stab_roi_bgr.dtype == np.float32
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    gray0 = clahe.apply(cv2.cvtColor(stab_roi_bgr[0], cv2.COLOR_BGR2GRAY))
+    gray_ref = clahe.apply(_frame_to_gray_u8(stab_roi_bgr[ref_idx]))
     sigma = max(4.0, min(w, h) / 6.0)
     grid_x, grid_y = np.meshgrid(
         np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32)
     )
 
-    for t in range(1, n_frames):
-        gray_t = clahe.apply(cv2.cvtColor(stab_roi_bgr[t], cv2.COLOR_BGR2GRAY))
+    done_count = 1
+    if progress_cb:
+        progress_cb(done_count / n_frames)
+
+    for t in range(n_frames):
+        if t == ref_idx:
+            continue
+        gray_t = clahe.apply(_frame_to_gray_u8(stab_roi_bgr[t]))
         flow = cv2.calcOpticalFlowFarneback(
-            gray0,
+            gray_ref,
             gray_t,
             None,
             pyr_scale=0.5,
@@ -740,16 +858,20 @@ def refine_non_rigid_roi(
         )
         map_x = grid_x + smooth_flow[..., 0]
         map_y = grid_y + smooth_flow[..., 1]
-        refined[t] = cv2.remap(
+        remapped = cv2.remap(
             stab_roi_bgr[t],
             map_x,
             map_y,
             interpolation=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_REPLICATE,
         )
-        flows.append(smooth_flow)
+        if is_f32:
+            np.clip(remapped, 0.0, 1.0, out=remapped)
+        refined[t] = remapped
+        flows[t] = smooth_flow
+        done_count += 1
         if progress_cb:
-            progress_cb((t + 1) / n_frames)
+            progress_cb(done_count / n_frames)
 
     return refined, flows
 
@@ -771,9 +893,11 @@ def unwarp_non_rigid_delta(
         np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32)
     )
     out = np.empty_like(delta_roi_bgr)
-    out[0] = delta_roi_bgr[0]
-    for t in range(1, len(delta_roi_bgr)):
+    for t in range(len(delta_roi_bgr)):
         flow = flows[t]
+        if not np.any(flow):
+            out[t] = delta_roi_bgr[t]
+            continue
         map_x = grid_x - flow[..., 0]
         map_y = grid_y - flow[..., 1]
         out[t] = cv2.remap(

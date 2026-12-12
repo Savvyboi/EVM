@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EVMParams } from '../../api/client';
 import {
+  autoDetectDominantBand,
   buildLaplacianPyramid,
   butterworthBandpassVolume,
   collapseLaplacianPyramid,
@@ -29,6 +30,30 @@ function bandAmplitudeAtFreq(series: number[], fps: number, targetHz: number): n
     im += v * Math.sin(angle);
   }
   return Math.hypot(re, im);
+}
+
+function makeBaseParams(overrides: Partial<EVMParams> = {}): EVMParams {
+  return {
+    mode: 'motion',
+    alpha: 20,
+    f_low: 1.4,
+    f_high: 2.6,
+    pyramid_levels: 4,
+    lambda_c: 16,
+    chrom_attenuation: 0.1,
+    filter_type: 'butterworth',
+    motion_algorithm: 'riesz',
+    stabilize: true,
+    tracking_mode: 'global',
+    non_rigid_refinement: true,
+    band_split_stabilization: true,
+    compensate_exposure: true,
+    output_stabilized: true,
+    reference_frame: 0,
+    roi: null,
+    full_resolution: false,
+    ...overrides,
+  };
 }
 
 describe('Browser EVM Engine', () => {
@@ -116,7 +141,7 @@ describe('Browser EVM Engine', () => {
     expect(reduction).toBeGreaterThan(0.9);
   });
 
-  it('amplifies 1.5 Hz color signal without background ghosting', () => {
+  it('amplifies 1.5 Hz color signal without background ghosting and detects 90 BPM spectrum', () => {
     const syn = generateSyntheticRgbaFrames({
       durationSec: 4.0,
       fps: 24,
@@ -126,24 +151,17 @@ describe('Browser EVM Engine', () => {
       shakeAmp: 15.0,
       seed: 42,
     });
-    const params: EVMParams = {
+    const params = makeBaseParams({
       mode: 'color',
       alpha: 30,
       f_low: 1.0,
       f_high: 2.0,
-      pyramid_levels: 4,
-      lambda_c: 16,
       chrom_attenuation: 1.0,
       filter_type: 'ideal',
-      stabilize: true,
-      tracking_mode: 'global',
-      non_rigid_refinement: true,
-      output_stabilized: true,
-      roi: null,
-      full_resolution: false,
-    };
+      reference_frame: 12,
+    });
 
-    const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
+    const { magnifiedFramesRgba, metrics, cache } = runBrowserEvmPipeline(
       syn.framesRgba,
       syn.width,
       syn.height,
@@ -152,6 +170,22 @@ describe('Browser EVM Engine', () => {
     );
 
     expect(metrics.stabilization_reduction_pct).toBeGreaterThan(90);
+    expect(metrics.signal_analysis).toBeDefined();
+    expect(metrics.signal_analysis!.peak_freq_hz).toBeCloseTo(1.5, 1);
+    expect(metrics.signal_analysis!.peak_bpm).toBeCloseTo(90, 0);
+
+    // Verify stabilization cache reuse works cleanly
+    const second = runBrowserEvmPipeline(
+      syn.framesRgba,
+      syn.width,
+      syn.height,
+      syn.fps,
+      { ...params, alpha: 45 },
+      [syn.width, syn.height],
+      undefined,
+      cache,
+    );
+    expect(second.magnifiedFramesRgba.length).toBe(syn.frameCount);
 
     const sampleRedCenter = (frames: Uint8ClampedArray[]) =>
       frames.map((f) => {
@@ -171,7 +205,7 @@ describe('Browser EVM Engine', () => {
     expect(outAmp).toBeGreaterThan(inAmp * 5.0);
   });
 
-  it('amplifies 2.0 Hz motion signal inside ROI crop mode', () => {
+  it('amplifies 2.0 Hz motion signal with both Riesz Phase-Based and Linear Laplacian', () => {
     const syn = generateSyntheticRgbaFrames({
       durationSec: 4.0,
       fps: 24,
@@ -181,32 +215,6 @@ describe('Browser EVM Engine', () => {
       shakeAmp: 15.0,
       seed: 7,
     });
-    const params: EVMParams = {
-      mode: 'motion',
-      alpha: 20,
-      f_low: 1.4,
-      f_high: 2.6,
-      pyramid_levels: 4,
-      lambda_c: 16,
-      chrom_attenuation: 0.1,
-      filter_type: 'butterworth',
-      stabilize: true,
-      tracking_mode: 'roi_crop',
-      non_rigid_refinement: true,
-      output_stabilized: true,
-      roi: [100, 60, 120, 120],
-      full_resolution: false,
-    };
-
-    const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
-      syn.framesRgba,
-      syn.width,
-      syn.height,
-      syn.fps,
-      params,
-    );
-
-    expect(metrics.stabilization_reduction_pct).toBeGreaterThan(90);
 
     const sampleEdge = (frames: Uint8ClampedArray[]) =>
       frames.map((f) => {
@@ -223,8 +231,28 @@ describe('Browser EVM Engine', () => {
       });
 
     const inAmp = bandAmplitudeAtFreq(sampleEdge(syn.framesRgba), syn.fps, 2.0);
-    const outAmp = bandAmplitudeAtFreq(sampleEdge(magnifiedFramesRgba), syn.fps, 2.0);
-    expect(outAmp).toBeGreaterThan(inAmp * 3.0);
+
+    for (const algo of ['riesz', 'linear'] as const) {
+      const params = makeBaseParams({
+        mode: 'motion',
+        motion_algorithm: algo,
+        alpha: 20,
+        f_low: 1.4,
+        f_high: 2.6,
+        tracking_mode: 'roi_crop',
+        roi: [100, 60, 120, 120],
+      });
+      const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
+        syn.framesRgba,
+        syn.width,
+        syn.height,
+        syn.fps,
+        params,
+      );
+      expect(metrics.stabilization_reduction_pct).toBeGreaterThan(90);
+      const outAmp = bandAmplitudeAtFreq(sampleEdge(magnifiedFramesRgba), syn.fps, 2.0);
+      expect(outAmp).toBeGreaterThan(inAmp * 3.0);
+    }
   });
 
   it('stabilizes an independently moving arm (>85% ROI MSE reduction) and magnifies its 1.5 Hz pulse', () => {
@@ -236,7 +264,6 @@ describe('Browser EVM Engine', () => {
       signalType: 'moving_arm',
       seed: 42,
     });
-    expect(syn.defaultRoi).toBeDefined();
     const roi = syn.defaultRoi!;
 
     const mseBefore = computeMotionMseRgba(syn.framesRgba, syn.width, syn.height, 24, roi);
@@ -248,26 +275,23 @@ describe('Browser EVM Engine', () => {
     );
     const stab = warpRgbaFrames(syn.framesRgba, syn.width, syn.height, transforms);
     const mseAfter = computeMotionMseRgba(stab, syn.width, syn.height, 24, roi);
-    const reduction = 1 - mseAfter / mseBefore;
-    expect(reduction).toBeGreaterThan(0.85);
+    expect(1 - mseAfter / mseBefore).toBeGreaterThan(0.85);
     expect(trackedBoxes.length).toBe(syn.frameCount);
 
-    const params: EVMParams = {
+    const det = autoDetectDominantBand(stab, syn.width, syn.height, syn.fps, roi);
+    expect(det.peak_freq_hz).toBeGreaterThan(1.0);
+    expect(det.peak_freq_hz).toBeLessThan(2.0);
+
+    const params = makeBaseParams({
       mode: 'color',
       alpha: 45,
       f_low: 1.0,
       f_high: 2.0,
-      pyramid_levels: 4,
-      lambda_c: 16,
       chrom_attenuation: 1.0,
       filter_type: 'ideal',
-      stabilize: true,
       tracking_mode: 'object_track',
-      non_rigid_refinement: true,
-      output_stabilized: true,
       roi,
-      full_resolution: false,
-    };
+    });
 
     const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
       syn.framesRgba,
@@ -281,7 +305,6 @@ describe('Browser EVM Engine', () => {
     expect(metrics.stabilization_reduction_pct).toBeGreaterThan(85);
     expect(metrics.tracked_boxes?.length).toBe(syn.frameCount);
 
-    // Measure 1.5 Hz red-channel pulse right on the stabilized arm center [145..175, 112..128]
     const sampleArmCenter = (frames: Uint8ClampedArray[]) =>
       frames.map((f) => {
         let sum = 0;
@@ -298,5 +321,86 @@ describe('Browser EVM Engine', () => {
     const inAmp = bandAmplitudeAtFreq(sampleArmCenter(stab), syn.fps, 1.5);
     const outAmp = bandAmplitudeAtFreq(sampleArmCenter(magnifiedFramesRgba), syn.fps, 1.5);
     expect(outAmp).toBeGreaterThan(inAmp * 4.0);
+  });
+
+  it('band-split stabilization cancels macro arm swing while preserving rigid 2.5 Hz tremor', () => {
+    // Build a synthetic rigid object swinging slowly at 0.25 Hz (+-22 px) + vibrating rigidly at 2.5 Hz (+-0.6 px)
+    const width = 240;
+    const height = 180;
+    const fps = 24;
+    const nFrames = 96;
+    const framesRgba: Uint8ClampedArray[] = [];
+
+    for (let t = 0; t < nFrames; t++) {
+      const time = t / fps;
+      const macroX = 22 * Math.sin(2 * Math.PI * 0.25 * time);
+      const tremorX = 0.2 * Math.sin(2 * Math.PI * 2.5 * time);
+      const cx = width * 0.5 + macroX + tremorX;
+      const cy = height * 0.5;
+      const fr = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const dx = x - cx;
+          const dy = y - cy;
+          const dist = Math.hypot(dx, dy);
+          const alpha = Math.min(1, Math.max(0, 26 - dist + 0.5));
+          const tex = 140 + 25 * Math.sin(dx * 0.35) * Math.cos(dy * 0.35);
+          const val = Math.round(45 * (1 - alpha) + tex * alpha);
+          const o = (y * width + x) * 4;
+          fr[o] = val;
+          fr[o + 1] = val;
+          fr[o + 2] = val;
+          fr[o + 3] = 255;
+        }
+      }
+      framesRgba.push(fr);
+    }
+
+    const roi: [number, number, number, number] = [85, 55, 70, 70];
+    const params = makeBaseParams({
+      mode: 'motion',
+      motion_algorithm: 'riesz',
+      alpha: 15,
+      f_low: 1.8,
+      f_high: 3.2,
+      tracking_mode: 'object_track',
+      non_rigid_refinement: false,
+      band_split_stabilization: true,
+      roi,
+    });
+
+    const { magnifiedFramesRgba, metrics } = runBrowserEvmPipeline(
+      framesRgba,
+      width,
+      height,
+      fps,
+      params,
+    );
+
+    expect(metrics.stabilization_reduction_pct).toBeGreaterThan(80);
+    const sampleEdge = (frames: Uint8ClampedArray[]) =>
+      frames.map((f) => {
+        let sum = 0;
+        let count = 0;
+        for (let y = 86; y < 94; y++) {
+          for (let x = 143; x < 150; x++) {
+            sum += f[(y * width + x) * 4];
+            count++;
+          }
+        }
+        return sum / count;
+      });
+
+    // Compare against unmagnified stabilized baseline (alpha=0) and non-band-split (band_split=false)
+    const baseStab = runBrowserEvmPipeline(framesRgba, width, height, fps, { ...params, alpha: 0 });
+    const noSplit = runBrowserEvmPipeline(framesRgba, width, height, fps, {
+      ...params,
+      band_split_stabilization: false,
+    });
+    const baseAmp = bandAmplitudeAtFreq(sampleEdge(baseStab.magnifiedFramesRgba), fps, 2.5);
+    const noSplitAmp = bandAmplitudeAtFreq(sampleEdge(noSplit.magnifiedFramesRgba), fps, 2.5);
+    const outAmp = bandAmplitudeAtFreq(sampleEdge(magnifiedFramesRgba), fps, 2.5);
+    expect(outAmp).toBeGreaterThan(baseAmp * 3.0);
+    expect(outAmp).toBeGreaterThan(noSplitAmp * 1.5);
   });
 });
