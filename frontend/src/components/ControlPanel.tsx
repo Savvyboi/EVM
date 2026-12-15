@@ -160,9 +160,16 @@ export function ControlPanel({
   const [isMicTuning, setIsMicTuning] = useState(false);
   const [micTuneNote, setMicTuneNote] = useState<string | null>(null);
   const micTuneRef = useRef<LiveMicAnalyzer | null>(null);
+  const micTuneTimerRef = useRef<number | null>(null);
+  const paramsRef = useRef(params);
+  paramsRef.current = params;
 
   useEffect(() => {
     return () => {
+      if (micTuneTimerRef.current !== null) {
+        window.clearTimeout(micTuneTimerRef.current);
+        micTuneTimerRef.current = null;
+      }
       micTuneRef.current?.stop();
       micTuneRef.current = null;
     };
@@ -170,6 +177,10 @@ export function ControlPanel({
 
   const handleMicTune = async () => {
     if (isMicTuning) {
+      if (micTuneTimerRef.current !== null) {
+        window.clearTimeout(micTuneTimerRef.current);
+        micTuneTimerRef.current = null;
+      }
       micTuneRef.current?.stop();
       micTuneRef.current = null;
       setIsMicTuning(false);
@@ -195,10 +206,11 @@ export function ControlPanel({
       if (performance.now() - started >= 1800) {
         mic.stop();
         micTuneRef.current = null;
+        micTuneTimerRef.current = null;
         setIsMicTuning(false);
         if (bestSnap.peakHz !== null && bestSnap.suggestedBand) {
           onChange({
-            ...params,
+            ...paramsRef.current,
             mode: 'motion',
             f_low: bestSnap.suggestedBand.f_low,
             f_high: bestSnap.suggestedBand.f_high,
@@ -213,9 +225,15 @@ export function ControlPanel({
         }
         return;
       }
-      window.setTimeout(poll, 160);
+      if (micTuneTimerRef.current !== null) {
+        window.clearTimeout(micTuneTimerRef.current);
+      }
+      micTuneTimerRef.current = window.setTimeout(poll, 160);
     };
-    window.setTimeout(poll, 220);
+    if (micTuneTimerRef.current !== null) {
+      window.clearTimeout(micTuneTimerRef.current);
+    }
+    micTuneTimerRef.current = window.setTimeout(poll, 220);
   };
 
   const matchedGoal = GOAL_CHIPS.find((goal) => {
@@ -506,7 +524,7 @@ export function ControlPanel({
               type="range"
               min={0.05}
               max={maxFreqSlider}
-              step={0.05}
+              step={0.01}
               value={params.f_low}
               onChange={(e) => handleLowFreqChange(Number(e.target.value))}
               className="w-full"
@@ -530,7 +548,7 @@ export function ControlPanel({
               type="range"
               min={0.1}
               max={maxFreqSlider}
-              step={0.05}
+              step={0.01}
               value={params.f_high}
               onChange={(e) => handleHighFreqChange(Number(e.target.value))}
               className="w-full"

@@ -1593,7 +1593,7 @@ def _compute_signal_analysis(
     pcg_agreement_pct: float | None = None
     if cfg.pcg_envelope is not None and len(cfg.pcg_envelope) == n_frames:
         pcg_bpm, ptt_ms, pcg_agreement_pct = _compute_pcg_optical_fusion(
-            raw_for_bp, cfg.pcg_envelope, eff_fps
+            raw_1d.astype(np.float64), cfg.pcg_envelope, float(fps)
         )
     spectrogram = _compute_stft_spectrogram(
         bp_1d, fps=eff_fps, f_high=cfg.f_high, max_freq_show=max_freq

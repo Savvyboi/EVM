@@ -240,6 +240,7 @@ export function SignalChart({
       : null;
 
   const probes = probe_signals ?? [];
+  const maxRingdownFit = ringdown_fit && ringdown_fit.length >= 2 ? Math.max(0, ...ringdown_fit) : 0;
   const specMaxF = spectrogram ? spectrogram.freqs[spectrogram.freqs.length - 1] || maxFBase : maxFBase;
 
   return (
@@ -427,7 +428,7 @@ export function SignalChart({
                     .join(' ')}
                 />
               )}
-              {ringdown_fit && ringdown_fit.length >= 2 && (
+              {ringdown_fit && ringdown_fit.length >= 2 && maxRingdownFit > 1e-6 && (
                 <polyline
                   fill="none"
                   stroke="#34d399"
@@ -435,9 +436,8 @@ export function SignalChart({
                   strokeDasharray="4 2"
                   points={ringdown_fit
                     .map((v, i) => {
-                      const maxFit = Math.max(1e-6, ...ringdown_fit);
                       const x = padX + ((times[i] ?? 0) / tMax) * (wW - 2 * padX);
-                      const y = wH - padY - Math.min(1, v / maxFit) * (wH - 2 * padY);
+                      const y = wH - padY - Math.min(1, v / maxRingdownFit) * (wH - 2 * padY);
                       return `${x.toFixed(1)},${y.toFixed(1)}`;
                     })
                     .join(' ')}

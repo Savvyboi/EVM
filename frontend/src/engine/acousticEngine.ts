@@ -145,27 +145,36 @@ export function detectMicPeakFrequency(
 
   let bestK = kMin;
   let bestVal = -Infinity;
+  let minFinite = Infinity;
   const vals: number[] = [];
   for (let k = kMin; k <= kMax; k++) {
     const v = magnitudes[k];
+    if (!Number.isFinite(v)) continue;
     vals.push(v);
+    if (v < minFinite) minFinite = v;
     if (v > bestVal) {
       bestVal = v;
       bestK = k;
     }
   }
-  if (!Number.isFinite(bestVal) || bestVal <= 0) {
+  if (vals.length === 0 || !Number.isFinite(bestVal)) {
     return { peakHz: null, snrDb: 0 };
   }
 
   vals.sort((a, b) => a - b);
   const median = vals[Math.floor(vals.length / 2)];
-  // AnalyserNode.getFloatFrequencyData gives dB (< 0), linear spectra give >= 0
-  const isDbScale = bestVal <= 0 && median < 0;
+  // AnalyserNode.getFloatFrequencyData gives dBFS (<= 0), linear spectra give >= 0
+  const isDbScale = bestVal <= 0 && minFinite < 0;
   let snrDb = 0;
   if (isDbScale) {
+    if (bestVal <= -105) {
+      return { peakHz: null, snrDb: 0 };
+    }
     snrDb = Number(Math.max(0, bestVal - median).toFixed(1));
   } else {
+    if (bestVal <= 0) {
+      return { peakHz: null, snrDb: 0 };
+    }
     snrDb = Number((20 * Math.log10(Math.max(1e-9, bestVal) / Math.max(1e-9, median))).toFixed(1));
   }
 
@@ -178,7 +187,10 @@ export function detectMicPeakFrequency(
   const y0 = magnitudes[bestK];
   const yp = magnitudes[bestK + 1];
   const denom = 2 * (ym - 2 * y0 + yp);
-  const delta = Math.abs(denom) > 1e-9 ? Math.max(-0.5, Math.min(0.5, (ym - yp) / denom)) : 0;
+  const delta =
+    Number.isFinite(ym) && Number.isFinite(y0) && Number.isFinite(yp) && Math.abs(denom) > 1e-9
+      ? Math.max(-0.5, Math.min(0.5, (ym - yp) / denom))
+      : 0;
   const peakHz = Number(((bestK + delta) * df).toFixed(2));
   return { peakHz, snrDb };
 }
@@ -249,7 +261,10 @@ export function extractAudioEnvelopesForVideo(
     acousticRaw[f] = rms;
     if (rms > maxAc) maxAc = rms;
   }
-  const acousticEnvelope = Array.from(acousticRaw, (v) => Number((v / maxAc).toFixed(4)));
+  const acousticEnvelope =
+    maxAc <= 1e-4
+      ? new Array<number>(nFrames).fill(0)
+      : Array.from(acousticRaw, (v) => Number((v / maxAc).toFixed(4)));
 
   // 2. Phonocardiogram (PCG) S1/S2 envelope: downsample to ~1000 Hz, 25–140 Hz bandpass, square & pool
   const targetPcgFs = Math.min(sampleRate, 1000);
@@ -279,7 +294,10 @@ export function extractAudioEnvelopesForVideo(
     pcgRaw[f] = val;
     if (val > maxPcg) maxPcg = val;
   }
-  const pcgEnvelope = Array.from(pcgRaw, (v) => Number((v / maxPcg).toFixed(4)));
+  const pcgEnvelope =
+    maxPcg <= 1e-4
+      ? new Array<number>(nFrames).fill(0)
+      : Array.from(pcgRaw, (v) => Number((v / maxPcg).toFixed(4)));
 
   // 3. Dominant audio frequency (downsample cleanly up to ~4000 Hz)
   let dominantAudioHz: number | null = null;

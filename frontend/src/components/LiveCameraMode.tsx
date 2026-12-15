@@ -39,6 +39,7 @@ export interface CapturedLiveClip {
   pcgEnvelope?: number[];
   dominantAudioHz?: number | null;
   captureTrigger?: 'manual' | 'impact';
+  lockedBand?: { f_low: number; f_high: number };
   preset: 'pulse' | 'breathing' | 'vibration';
   defaultRoi?: [number, number, number, number];
 }
@@ -110,6 +111,9 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
   const gpuBusyRef = useRef(false);
   const micRef = useRef<LiveMicAnalyzer | null>(null);
   const sonifierRef = useRef<LiveOpticalSonifier | null>(null);
+  const mountedRef = useRef(true);
+  const micPendingRef = useRef(false);
+  const cpuResetRef = useRef(false);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [selfiePulseMode, setSelfiePulseMode] = useState(false);
@@ -120,6 +124,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
   const [overlay, setOverlay] = useState<LiveOverlay>('normal');
   const [paused, setPaused] = useState(false);
   const [camError, setCamError] = useState<string | null>(null);
+  const [micError, setMicError] = useState<string | null>(null);
   const [fpsDisplay, setFpsDisplay] = useState(0);
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
@@ -194,6 +199,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
     probePos,
     fpsEstimate: targetFps,
   });
+  const currentFpsEst = fpsDisplay > 5 ? fpsDisplay : targetFps;
   stateRef.current = {
     goal,
     alpha,
@@ -204,8 +210,20 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
     micLockedBand,
     audioProbeOn,
     probePos,
-    fpsEstimate: fpsDisplay > 5 ? fpsDisplay : targetFps,
+    fpsEstimate: currentFpsEst,
   };
+
+  useEffect(() => {
+    cpuResetRef.current = true;
+  }, [goal, micLockedBand]);
+
+  useEffect(() => {
+    if (camError && audioProbeOn) {
+      sonifierRef.current?.stop();
+      sonifierRef.current = null;
+      setAudioProbeOn(false);
+    }
+  }, [camError, audioProbeOn]);
 
   useEffect(() => {
     if (!isExpanded) return;
@@ -217,7 +235,9 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
   }, [isExpanded]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       micRef.current?.stop();
       micRef.current = null;
       sonifierRef.current?.stop();
@@ -298,25 +318,38 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
   }, [micOn, knockArmed, knockDbThreshold]);
 
   const handleToggleMic = async () => {
+    if (micPendingRef.current) return;
     if (micOn) {
       micRef.current?.stop();
       micRef.current = null;
       setMicOn(false);
+      setMicError(null);
       setKnockArmed(false);
       setMicLockedBand(null);
       return;
     }
+    micPendingRef.current = true;
+    setMicError(null);
     const mic = new LiveMicAnalyzer();
-    const ok = await mic.start();
-    if (!ok) {
-      setCamError('Microphone permission denied or unsupported in this browser.');
-      return;
+    try {
+      const ok = await mic.start();
+      if (!mountedRef.current) {
+        mic.stop();
+        return;
+      }
+      if (!ok) {
+        setMicError('Microphone permission denied or unsupported in this browser.');
+        return;
+      }
+      micRef.current = mic;
+      setMicOn(true);
+    } finally {
+      micPendingRef.current = false;
     }
-    micRef.current = mic;
-    setMicOn(true);
   };
 
   const handleToggleAudioProbe = () => {
+    if (camError) return;
     if (audioProbeOn) {
       sonifierRef.current?.stop();
       sonifierRef.current = null;
@@ -459,6 +492,22 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
         vid.srcObject = stream;
         await vid.play();
 
+        if (vid.videoWidth === 0 || vid.videoHeight === 0) {
+          await new Promise<void>((resolve) => {
+            const onMeta = () => {
+              window.clearTimeout(timer);
+              vid.removeEventListener('loadedmetadata', onMeta);
+              resolve();
+            };
+            const timer = window.setTimeout(() => {
+              vid.removeEventListener('loadedmetadata', onMeta);
+              resolve();
+            }, 1500);
+            vid.addEventListener('loadedmetadata', onMeta, { once: true });
+          });
+          if (cancelled) return;
+        }
+
         const vw = vid.videoWidth || 640;
         const vh = vid.videoHeight || 480;
         setCamAspect({ w: vw, h: vh });
@@ -484,6 +533,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
         let probePatchLpHigh = 0;
         let probePatchInit = false;
         let initialized = false;
+        let prevGpuWanted = false;
         let lastTime = performance.now();
         let frameCounter = 0;
         let fpsTimer = performance.now();
@@ -555,6 +605,9 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
                 pcgEnvelope: audioBundle?.pcgEnvelope,
                 dominantAudioHz: audioBundle?.dominantAudioHz ?? null,
                 captureTrigger: cap.trigger,
+                lockedBand: lockBand
+                  ? { f_low: lockBand.f_low, f_high: lockBand.f_high }
+                  : undefined,
                 preset: curGoal,
                 defaultRoi: selfiePulseModeRef.current
                   ? [
@@ -570,6 +623,12 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
 
           workCtx.drawImage(vid, 0, 0, procW, procH);
           const raw = workCtx.getImageData(0, 0, procW, procH).data;
+
+          if (cpuResetRef.current) {
+            initialized = false;
+            probePatchInit = false;
+            cpuResetRef.current = false;
+          }
 
           if (!initialized) {
             for (let i = 0; i < nPix; i++) {
@@ -639,6 +698,19 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
           }
 
           const gpuWanted = gpuOn && gpuOk && curOverlay === 'normal' && gpuEngineRef.current;
+          if (!gpuWanted && prevGpuWanted) {
+            for (let i = 0; i < nPix; i++) {
+              const s = i * 4;
+              const d = i * 3;
+              lpLow[d] = raw[s];
+              lpLow[d + 1] = raw[s + 1];
+              lpLow[d + 2] = raw[s + 2];
+              lpHigh[d] = raw[s];
+              lpHigh[d + 1] = raw[s + 1];
+              lpHigh[d + 2] = raw[s + 2];
+            }
+          }
+          prevGpuWanted = Boolean(gpuWanted);
           if (gpuWanted) {
             if (!gpuBusyRef.current) {
               gpuBusyRef.current = true;
@@ -754,7 +826,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
       aria-label="Real-time live camera magnification"
       className={
         isExpanded
-          ? 'fixed inset-0 z-50 flex flex-col gap-3 overflow-y-auto bg-slate-950 p-3 text-slate-100 sm:p-5'
+          ? 'fixed inset-0 z-50 flex flex-col gap-3 overflow-y-auto bg-[var(--bg-canvas)] p-3 text-[var(--text-primary)] sm:p-5'
           : 'flex flex-col gap-4 rounded-2xl border border-[var(--accent-color)] bg-[var(--bg-surface)] p-4 shadow-sm sm:p-5'
       }
     >
@@ -791,7 +863,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
             aria-pressed={micOn}
             className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
               micOn
-                ? 'border-amber-500 bg-amber-500/20 text-amber-300'
+                ? 'border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-300'
                 : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-primary)] hover:border-[var(--accent-color)]'
             }`}
           >
@@ -801,11 +873,12 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
 
           <button
             type="button"
+            disabled={Boolean(camError)}
             onClick={handleToggleAudioProbe}
             aria-pressed={audioProbeOn}
-            className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+            className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
               audioProbeOn
-                ? 'border-cyan-500 bg-cyan-500/20 text-cyan-300'
+                ? 'border-cyan-500 bg-cyan-500/20 text-cyan-800 dark:text-cyan-300'
                 : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-primary)] hover:border-[var(--accent-color)]'
             }`}
             title="Hear live optical motion at the crosshair via Web Audio"
@@ -820,7 +893,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
             aria-pressed={selfiePulseMode}
             className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
               selfiePulseMode
-                ? 'border-rose-500 bg-rose-500/20 text-rose-400'
+                ? 'border-rose-500 bg-rose-500/20 text-rose-700 dark:text-rose-300'
                 : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-primary)] hover:border-[var(--accent-color)]'
             }`}
           >
@@ -858,18 +931,35 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
         </div>
       </div>
 
+      {micError && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--warning-border)] bg-[var(--warning-bg)] px-3 py-2 text-xs text-[var(--warning-text)]"
+        >
+          <span>{micError}</span>
+          <button
+            type="button"
+            onClick={() => setMicError(null)}
+            aria-label="Dismiss microphone notice"
+            className="cursor-pointer rounded p-0.5 hover:opacity-80"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {/* Acoustic & Microphone Stroboscopic Lock + Impact Knock Trigger Bar */}
       {micOn && (
         <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2.5">
-            <span className="font-mono font-semibold text-amber-300">
+            <span className="font-mono font-semibold text-amber-800 dark:text-amber-300">
               {micSnap.dbLevel.toFixed(0)} dB
             </span>
             {micSnap.peakHz !== null ? (
-              <span className="font-mono text-slate-200">
+              <span className="font-mono text-[var(--text-primary)]">
                 Mic {micSnap.peakHz.toFixed(1)} Hz
                 {micSnap.isAliased && micSnap.aliasHz !== null
-                  ? ` → Alias ${micSnap.aliasHz.toFixed(2)} Hz @ ${stateRef.current.fpsEstimate}fps`
+                  ? ` → Alias ${micSnap.aliasHz.toFixed(2)} Hz @ ${currentFpsEst}fps`
                   : ''}
                 {micSnap.nearDcWarning ? ' (near-DC!)' : ''}
               </span>
@@ -883,7 +973,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
               <button
                 type="button"
                 onClick={() => setMicLockedBand(null)}
-                className="cursor-pointer rounded-lg border border-amber-400 bg-amber-500/25 px-2.5 py-1 font-semibold text-amber-200"
+                className="cursor-pointer rounded-lg border border-amber-500 bg-amber-500/20 px-2.5 py-1 font-semibold text-amber-900 dark:text-amber-200"
               >
                 Clear Lock ({micLockedBand.label})
               </button>
@@ -892,14 +982,15 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
                 type="button"
                 disabled={!micSnap.suggestedBand}
                 onClick={() => {
-                  if (!micSnap.suggestedBand) return;
+                  if (!micSnap.suggestedBand || micSnap.peakHz === null) return;
+                  const targetHz = micSnap.aliasHz ?? micSnap.peakHz;
                   setMicLockedBand({
                     ...micSnap.suggestedBand,
-                    label: `${micSnap.peakHz}Hz→${micSnap.aliasHz}Hz`,
+                    label: `${micSnap.peakHz.toFixed(1)}Hz→${targetHz.toFixed(1)}Hz`,
                   });
                   setGoal('vibration');
                 }}
-                className="cursor-pointer rounded-lg border border-amber-500/50 bg-[var(--bg-surface)] px-2.5 py-1 font-semibold text-amber-300 disabled:opacity-45"
+                className="cursor-pointer rounded-lg border border-amber-500/50 bg-[var(--bg-surface)] px-2.5 py-1 font-semibold text-amber-800 dark:text-amber-300 disabled:opacity-45"
               >
                 Lock to Mic Alias
               </button>
@@ -923,7 +1014,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
                 aria-pressed={knockArmed}
                 className={`cursor-pointer rounded-lg border px-2 py-1 font-semibold ${
                   knockArmed
-                    ? 'animate-pulse border-rose-500 bg-rose-500/25 text-rose-300'
+                    ? 'animate-pulse border-rose-500 bg-rose-500/25 text-rose-700 dark:text-rose-300'
                     : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
                 }`}
               >
@@ -937,7 +1028,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
       {/* Live Audio Probe Controls */}
       {audioProbeOn && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-3 py-2 text-xs">
-          <span className="text-cyan-200">
+          <span className="text-cyan-800 dark:text-cyan-200">
             Audio Probe active — tap video to move crosshair ({Math.round(probePos.xFrac * 100)}%, {Math.round(probePos.yFrac * 100)}%)
           </span>
           <div className="flex items-center gap-2">
@@ -989,7 +1080,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
       <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 px-3 py-2 text-[11px]">
         <div className="flex items-center gap-2">
           <span className="shrink-0 text-[var(--text-secondary)]">Motion Jitter</span>
-          <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-800">
+          <div className="h-2 flex-1 overflow-hidden rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]">
             <div
               className={`h-full transition-all ${
                 shakePct < 35 ? 'bg-emerald-500' : shakePct < 65 ? 'bg-amber-400' : 'bg-rose-500'
@@ -997,11 +1088,11 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
               style={{ width: `${shakePct}%` }}
             />
           </div>
-          <span className="w-8 text-right font-mono">{shakePct}%</span>
+          <span className="w-8 text-right font-mono text-[var(--text-primary)]">{shakePct}%</span>
         </div>
         <div className="flex items-center gap-2">
           <span className="shrink-0 text-[var(--text-secondary)]">Clipped Glare</span>
-          <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-800">
+          <div className="h-2 flex-1 overflow-hidden rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]">
             <div
               className={`h-full transition-all ${
                 clipPct < 5 ? 'bg-emerald-500' : clipPct < 15 ? 'bg-amber-400' : 'bg-rose-500'
@@ -1009,7 +1100,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
               style={{ width: `${Math.min(100, clipPct * 3)}%` }}
             />
           </div>
-          <span className="w-8 text-right font-mono">{clipPct}%</span>
+          <span className="w-8 text-right font-mono text-[var(--text-primary)]">{clipPct}%</span>
         </div>
       </div>
 
@@ -1023,73 +1114,59 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
       ) : (
         <>
           <div
-            style={isExpanded ? undefined : { aspectRatio: `${camAspect.w} / ${camAspect.h}` }}
+            style={{ containerType: 'size' }}
             className={
               isExpanded
-                ? 'relative flex min-h-[45vh] flex-1 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-strong)] bg-black'
-                : 'relative mx-auto max-h-[70vh] w-full max-w-5xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-black'
+                ? 'relative flex min-h-[50vh] flex-1 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-strong)] bg-black'
+                : 'relative mx-auto flex h-[56vh] min-h-[300px] max-h-[72vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-xl border border-[var(--border-strong)] bg-black'
             }
           >
-            <video ref={videoRef} playsInline muted className="hidden" />
-            <canvas
-              ref={displayCanvasRef}
-              onPointerDown={handleCanvasProbePlace}
-              className={`block h-full w-full bg-black object-contain ${audioProbeOn ? 'cursor-crosshair' : ''}`}
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className="pointer-events-none absolute h-px w-px opacity-0"
             />
-            {audioProbeOn && (
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="pointer-events-none absolute inset-0 h-full w-full"
-              >
-                <circle
-                  cx={probePos.xFrac * 100}
-                  cy={probePos.yFrac * 100}
-                  r="4"
-                  fill="none"
-                  stroke="#22d3ee"
-                  strokeWidth="0.9"
-                />
-                <line
-                  x1={probePos.xFrac * 100 - 6}
-                  y1={probePos.yFrac * 100}
-                  x2={probePos.xFrac * 100 + 6}
-                  y2={probePos.yFrac * 100}
-                  stroke="#22d3ee"
-                  strokeWidth="0.7"
-                />
-                <line
-                  x1={probePos.xFrac * 100}
-                  y1={probePos.yFrac * 100 - 6}
-                  x2={probePos.xFrac * 100}
-                  y2={probePos.yFrac * 100 + 6}
-                  stroke="#22d3ee"
-                  strokeWidth="0.7"
-                />
-              </svg>
-            )}
-            {selfiePulseMode && (
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="pointer-events-none absolute inset-0 h-full w-full"
-              >
-                <rect
-                  x="28"
-                  y="16"
-                  width="44"
-                  height="54"
-                  rx="8"
-                  fill="none"
-                  stroke="#fb7185"
-                  strokeWidth="1.2"
-                  strokeDasharray="3 2"
-                />
-                <text x="50" y="12" textAnchor="middle" fill="#fecdd3" fontSize="4.5" fontWeight="bold">
-                  CENTER FOREHEAD INSIDE GUIDE
-                </text>
-              </svg>
-            )}
+            <div
+              style={{
+                aspectRatio: `${camAspect.w} / ${camAspect.h}`,
+                width: `min(100cqw, calc(100cqh * ${camAspect.w} / ${camAspect.h}))`,
+                height: `min(100cqh, calc(100cqw * ${camAspect.h} / ${camAspect.w}))`,
+              }}
+              className="relative"
+            >
+              <canvas
+                ref={displayCanvasRef}
+                onPointerDown={handleCanvasProbePlace}
+                className={`block h-full w-full bg-black ${audioProbeOn ? 'cursor-crosshair' : ''}`}
+              />
+              {audioProbeOn && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    left: `${probePos.xFrac * 100}%`,
+                    top: `${probePos.yFrac * 100}%`,
+                  }}
+                  className="pointer-events-none absolute h-8 w-8 -translate-x-1/2 -translate-y-1/2"
+                >
+                  <div className="h-full w-full rounded-full border-2 border-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.8)]" />
+                  <div className="absolute top-1/2 left-0 right-0 h-0.5 -translate-y-1/2 bg-cyan-400" />
+                  <div className="absolute top-0 bottom-0 left-1/2 w-0.5 -translate-x-1/2 bg-cyan-400" />
+                </div>
+              )}
+              {selfiePulseMode && (
+                <div
+                  aria-hidden="true"
+                  style={{ left: '28%', top: '16%', width: '44%', height: '54%' }}
+                  className="pointer-events-none absolute rounded-xl border-2 border-dashed border-rose-400"
+                >
+                  <span className="absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                    CENTER FOREHEAD INSIDE GUIDE
+                  </span>
+                </div>
+              )}
+            </div>
             <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-md bg-black/70 px-2 py-0.5 text-[11px] font-medium text-white">
               {overlay === 'ods_phase'
                 ? 'ODS Phase (Cyan/Magenta)'
@@ -1190,7 +1267,7 @@ export function LiveCameraMode({ onClose, onCapturedClip }: LiveCameraModeProps)
                 aria-pressed={useWebGpu}
                 className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-xl border px-2.5 py-1 text-xs font-semibold ${
                   useWebGpu
-                    ? 'border-indigo-500 bg-indigo-500/20 text-indigo-300'
+                    ? 'border-indigo-500 bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
                     : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]'
                 }`}
               >

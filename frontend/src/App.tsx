@@ -480,6 +480,7 @@ export default function App() {
     };
 
     clearBrowserWorkerCache();
+    setEngineMode('browser');
     setShowLiveCamera(false);
     setPendingTrim(null);
     setVideo(vid);
@@ -487,7 +488,9 @@ export default function App() {
     setActiveJobId(null);
 
     if (clip.preset === 'pulse') {
-      const band = clampBandToFps(0.8, 2.0, clip.fps);
+      const band = clip.lockedBand
+        ? clampBandToFps(clip.lockedBand.f_low, clip.lockedBand.f_high, clip.fps)
+        : clampBandToFps(0.8, 2.0, clip.fps);
       setParams({
         ...DEFAULT_PARAMS,
         mode: 'color',
@@ -501,7 +504,9 @@ export default function App() {
         roi: clip.defaultRoi ?? null,
       });
     } else if (clip.preset === 'breathing') {
-      const band = clampBandToFps(0.2, 0.5, clip.fps);
+      const band = clip.lockedBand
+        ? clampBandToFps(clip.lockedBand.f_low, clip.lockedBand.f_high, clip.fps)
+        : clampBandToFps(0.2, 0.5, clip.fps);
       setParams({
         ...DEFAULT_PARAMS,
         mode: 'motion',
@@ -513,7 +518,9 @@ export default function App() {
         roi: clip.defaultRoi ?? null,
       });
     } else {
-      const band = clampBandToFps(2.5, 8.0, clip.fps);
+      const band = clip.lockedBand
+        ? clampBandToFps(clip.lockedBand.f_low, clip.lockedBand.f_high, clip.fps)
+        : clampBandToFps(2.5, 8.0, clip.fps);
       setParams({
         ...DEFAULT_PARAMS,
         mode: 'motion',
@@ -531,7 +538,9 @@ export default function App() {
     if (!video) return;
     setError(null);
 
-    if (engineMode === 'browser') {
+    const useBrowserEngine =
+      engineMode === 'browser' || Boolean(video.browser_frames && video.browser_frames.length > 0);
+    if (useBrowserEngine) {
       cancelWorkerRef.current?.();
       setJob({
         job_id: 'browser_pending',

@@ -831,5 +831,25 @@ describe('Browser EVM Engine', () => {
     expect(sa.acoustic_coherence_pct).not.toBeNull();
     expect(sa.ptt_ms).not.toBeNull();
     expect(sa.pcg_bpm).not.toBeNull();
+
+    // 7. Negative dBFS AnalyserNode.getFloatFrequencyData() spectrum + silence handling
+    const dbMags = new Float32Array(2048).fill(-85);
+    dbMags[9] = -42;
+    dbMags[10] = -18;
+    dbMags[11] = -42;
+    dbMags[50] = -Infinity;
+    const dbPk = detectMicPeakFrequency(dbMags, 48000, 4096, 10, 2000);
+    expect(dbPk.peakHz).not.toBeNull();
+    expect(dbPk.peakHz!).toBeCloseTo((10 * 48000) / 4096, 1);
+    expect(dbPk.snrDb).toBeCloseTo(67, 1);
+
+    // Silence must return null peak and zeroed envelopes rather than amplifying noise floor
+    expect(detectMicPeakFrequency(new Float32Array(2048).fill(0), 48000, 4096, 10, 2000).peakHz).toBeNull();
+    expect(detectMicPeakFrequency(new Float32Array(2048).fill(-115), 48000, 4096, 10, 2000).peakHz).toBeNull();
+
+    const silentPcm = new Float32Array(8000).fill(1e-7);
+    const silentBundle = extractAudioEnvelopesForVideo(silentPcm, 8000, 1.0, 24);
+    expect(silentBundle.acousticEnvelope.every((v) => v === 0)).toBe(true);
+    expect(silentBundle.pcgEnvelope.every((v) => v === 0)).toBe(true);
   });
 });

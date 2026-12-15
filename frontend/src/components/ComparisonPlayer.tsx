@@ -1681,18 +1681,18 @@ export function ComparisonPlayer({
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 px-3.5 py-2.5">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {metrics?.signal_analysis?.peak_bpm != null && (
-              <span className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 font-mono font-semibold text-rose-400">
+              <span className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 font-mono font-semibold text-rose-700 dark:text-rose-300">
                 <HeartPulse className="h-3.5 w-3.5" aria-hidden="true" />
                 {metrics.signal_analysis.peak_bpm.toFixed(1)} BPM
               </span>
             )}
             {metrics?.signal_analysis?.hrv_rmssd_ms != null && (
-              <span className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 font-mono font-semibold text-rose-300">
+              <span className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 font-mono font-semibold text-rose-700 dark:text-rose-300">
                 HRV RMSSD {metrics.signal_analysis.hrv_rmssd_ms.toFixed(1)} ms
               </span>
             )}
             {metrics?.signal_analysis?.breathing_rpm != null && (
-              <span className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 font-mono font-semibold text-sky-300">
+              <span className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 font-mono font-semibold text-sky-700 dark:text-sky-300">
                 Breathing {metrics.signal_analysis.breathing_rpm.toFixed(1)} RPM
               </span>
             )}
@@ -1702,12 +1702,12 @@ export function ComparisonPlayer({
               </span>
             )}
             {metrics?.signal_analysis?.acoustic_coherence_pct != null && (
-              <span className="rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 font-mono font-semibold text-amber-300">
+              <span className="rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 font-mono font-semibold text-amber-800 dark:text-amber-300">
                 Acoustic Sync {metrics.signal_analysis.acoustic_coherence_pct.toFixed(0)}%
               </span>
             )}
             {metrics?.signal_analysis?.decay_time_s != null && (
-              <span className="rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-mono font-semibold text-emerald-300">
+              <span className="rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-mono font-semibold text-emerald-800 dark:text-emerald-300">
                 {metrics.signal_analysis.damping_ratio_zeta != null
                   ? `Damping ζ=${metrics.signal_analysis.damping_ratio_zeta.toFixed(4)} · `
                   : 'Decay '}
@@ -1715,7 +1715,7 @@ export function ComparisonPlayer({
               </span>
             )}
             {metrics?.signal_analysis?.ptt_ms != null && (
-              <span className="rounded-lg border border-fuchsia-500/35 bg-fuchsia-500/15 px-2.5 py-1 font-mono font-semibold text-fuchsia-300">
+              <span className="rounded-lg border border-fuchsia-500/35 bg-fuchsia-500/15 px-2.5 py-1 font-mono font-semibold text-fuchsia-800 dark:text-fuchsia-300">
                 PCG Fusion: PTT {metrics.signal_analysis.ptt_ms.toFixed(0)} ms
                 {metrics.signal_analysis.pcg_bpm != null
                   ? ` · ${metrics.signal_analysis.pcg_bpm.toFixed(0)} BPM`
