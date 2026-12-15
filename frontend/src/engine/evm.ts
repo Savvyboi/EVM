@@ -20,6 +20,10 @@ import type {
   SpectrogramData,
 } from '../api/client';
 import {
+  computePcgOpticalFusion,
+  computeRingDownDamping,
+} from './acousticEngine';
+import {
   buildForegroundWeights,
   computeMotionMseFloat3,
   computeObjectTransforms,
@@ -2449,11 +2453,14 @@ function computeSpatialMapsFloat3(
   fLow: number,
   fHigh: number,
   refIdx: number,
+  audioEnvelope?: number[] | null,
   gridW = 24,
   gridH = 18,
-): SpatialMaps | null {
+): { maps: SpatialMaps | null; acousticGrid?: number[]; acousticPct?: number | null } {
   const nFrames = stabRgbF3.length;
-  if (nFrames < 8 || width < gridW || height < gridH || fps <= 0) return null;
+  if (nFrames < 8 || width < gridW || height < gridH || fps <= 0) {
+    return { maps: null };
+  }
 
   const cellW = width / gridW;
   const cellH = height / gridH;
@@ -2597,12 +2604,77 @@ function computeSpatialMapsFloat3(
     ampNorm[c] = Number(Math.min(1, Math.max(0, norm)).toFixed(3));
   }
 
+  let acousticGrid: number[] | undefined;
+  let acousticPct: number | null = null;
+  if (audioEnvelope && audioEnvelope.length === nFrames && nFrames >= 8) {
+    let audMean = 0;
+    for (let t = 0; t < nFrames; t++) audMean += audioEnvelope[t];
+    audMean /= nFrames;
+    const audC = new Float64Array(nFrames);
+    let audNormSq = 0;
+    for (let t = 0; t < nFrames; t++) {
+      const v = audioEnvelope[t] - audMean;
+      audC[t] = v;
+      audNormSq += v * v;
+    }
+    const audNorm = Math.sqrt(audNormSq);
+    if (audNorm > 1e-8) {
+      const cellCorr = new Array<number>(nCells).fill(0);
+      const cellEnv = new Float64Array(nFrames);
+      const cellC = new Float64Array(nFrames);
+      const valsSorted: number[] = [];
+      for (let c = 0; c < nCells; c++) {
+        for (let t = 0; t < nFrames; t++) {
+          const t0 = Math.max(0, t - 1);
+          const t1 = Math.min(nFrames - 1, t + 1);
+          let s2 = 0;
+          for (let k = t0; k <= t1; k++) s2 += vol[k][c] * vol[k][c];
+          cellEnv[t] = Math.sqrt(s2 / (t1 - t0 + 1));
+        }
+        let cMean = 0;
+        for (let t = 0; t < nFrames; t++) cMean += cellEnv[t];
+        cMean /= nFrames;
+        let cNormSq = 0;
+        for (let t = 0; t < nFrames; t++) {
+          const v = cellEnv[t] - cMean;
+          cellC[t] = v;
+          cNormSq += v * v;
+        }
+        const cNorm = Math.sqrt(cNormSq);
+        let best = 0;
+        if (cNorm > 1e-8) {
+          const denom = cNorm * audNorm;
+          for (let lag = -2; lag <= 2; lag++) {
+            let dot = 0;
+            for (let t = 0; t < nFrames; t++) {
+              const j = t + lag;
+              if (j >= 0 && j < nFrames) dot += cellC[t] * audC[j];
+            }
+            const corr = dot / denom;
+            if (corr > best) best = corr;
+          }
+        }
+        const clamped = Number(Math.min(1, Math.max(0, best)).toFixed(3));
+        cellCorr[c] = clamped;
+        valsSorted.push(clamped);
+      }
+      valsSorted.sort((a, b) => a - b);
+      const p95 = valsSorted[Math.min(valsSorted.length - 1, Math.floor(0.95 * (valsSorted.length - 1)))];
+      acousticGrid = cellCorr;
+      acousticPct = Number((p95 * 100).toFixed(1));
+    }
+  }
+
   return {
-    grid_w: gridW,
-    grid_h: gridH,
-    dom_freq_hz: cellPeakHz,
-    amp_norm: ampNorm,
-    phase_offset_rad: phaseRad,
+    maps: {
+      grid_w: gridW,
+      grid_h: gridH,
+      dom_freq_hz: cellPeakHz,
+      amp_norm: ampNorm,
+      phase_offset_rad: phaseRad,
+    },
+    acousticGrid,
+    acousticPct,
   };
 }
 
@@ -3171,7 +3243,7 @@ function computeSignalSpectrum(
     orbitDy = uyVol.map((v) => Number(v[0].toFixed(4)));
   }
 
-  const spatialMaps = computeSpatialMapsFloat3(
+  const spatialRes = computeSpatialMapsFloat3(
     stabRgbF3,
     fullW,
     fullH,
@@ -3179,7 +3251,33 @@ function computeSignalSpectrum(
     params.f_low,
     params.f_high,
     refIdx,
+    params.audio_envelope,
   );
+  const spatialMaps = spatialRes.maps;
+
+  // Ring-down impact damping analysis (Feature 3)
+  let dampingRatioZeta: number | null = null;
+  let decayTimeS: number | null = null;
+  let ringdownFit: number[] | undefined;
+  const maxAbsW = waveform.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  const rmsW = Math.sqrt(waveform.reduce((a, v) => a + v * v, 0) / Math.max(1, waveform.length));
+  if (params.impact_analysis || (waveform.length >= 20 && rmsW > 1e-7 && maxAbsW > rmsW * 3.5)) {
+    const rd = computeRingDownDamping(waveform, effFps, peakFreq);
+    dampingRatioZeta = rd.dampingRatioZeta;
+    decayTimeS = rd.decayTimeS;
+    if (rd.decayTimeS !== null) ringdownFit = rd.fitCurve;
+  }
+
+  // Acoustic Heart Sound (PCG) + Optical rPPG fusion (Feature 4)
+  let pcgBpm: number | null = null;
+  let pttMs: number | null = null;
+  let pcgAgreementPct: number | null = null;
+  if (params.pcg_envelope && params.pcg_envelope.length === rawUnfiltered.length) {
+    const pcg = computePcgOpticalFusion(rawUnfiltered, params.pcg_envelope, effFps);
+    pcgBpm = pcg.pcgBpm;
+    pttMs = pcg.pttMs;
+    pcgAgreementPct = pcg.agreementPct;
+  }
 
   // Anomaly Alerts
   const anomalyAlerts: AnomalyAlert[] = [];
@@ -3251,6 +3349,22 @@ function computeSignalSpectrum(
     probe_signals: probeSignals,
     rppg_method_used: rppgUsed,
     skin_pixel_pct: skinPct,
+    acoustic_coherence_grid: spatialRes.acousticGrid,
+    acoustic_coherence_pct: spatialRes.acousticPct ?? null,
+    audio_envelope:
+      params.audio_envelope && params.audio_envelope.length === nWave
+        ? params.audio_envelope
+        : undefined,
+    pcg_envelope:
+      params.pcg_envelope && params.pcg_envelope.length === nWave
+        ? params.pcg_envelope
+        : undefined,
+    damping_ratio_zeta: dampingRatioZeta,
+    decay_time_s: decayTimeS,
+    ringdown_fit: ringdownFit,
+    pcg_bpm: pcgBpm,
+    ptt_ms: pttMs,
+    pcg_agreement_pct: pcgAgreementPct,
   };
 }
 

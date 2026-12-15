@@ -686,3 +686,42 @@ def test_unified_roadmap_backend_features():
     assert sa["snr_db"] is not None
     assert isinstance(sa["harmonics_hz"], list)
 
+
+def test_acoustic_coherence_ringdown_and_pcg_fusion_backend():
+    """Verify backend computes spatial acoustic coherence grid, ring-down damping, and PCG-optical PTT."""
+    fps = 30.0
+    n = 120
+    frames, _ = generate_synthetic_frames(
+        duration_sec=4.0,
+        fps=fps,
+        width=160,
+        height=120,
+        signal_type="motion",
+        shake_amp=0.0,
+        seed=31,
+    )
+    aud_env = [float(0.5 + 0.5 * np.sin(2.0 * np.pi * 2.0 * (t / fps))) for t in range(n)]
+    pcg_env = [float(np.sin(2.0 * np.pi * 1.3 * (t / fps))) for t in range(n)]
+
+    _, metrics = run_evm_pipeline(
+        frames,
+        fps=fps,
+        config=EVMConfig(
+            mode="motion",
+            alpha=15.0,
+            f_low=1.4,
+            f_high=2.6,
+            stabilize=False,
+            audio_envelope=aud_env,
+            pcg_envelope=pcg_env,
+            impact_analysis=True,
+        ),
+    )
+    sa = metrics["signal_analysis"]
+    assert sa["acoustic_coherence_grid"] is not None
+    assert len(sa["acoustic_coherence_grid"]) == sa["spatial_maps"]["grid_w"] * sa["spatial_maps"]["grid_h"]
+    assert sa["acoustic_coherence_pct"] is not None
+    assert sa["pcg_bpm"] is not None and abs(sa["pcg_bpm"] - 78.0) <= 10.0
+    assert sa["ptt_ms"] is not None and 35.0 <= sa["ptt_ms"] <= 430.0
+
+

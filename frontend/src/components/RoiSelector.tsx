@@ -40,6 +40,38 @@ interface Point {
   y: number;
 }
 
+function toMillimeters(val: number, unit: ScaleUnit): number {
+  switch (unit) {
+    case 'um':
+      return val * 0.001;
+    case 'cm':
+      return val * 10;
+    case 'in':
+      return val * 25.4;
+    case 'mils':
+      return val * 0.0254;
+    case 'mm':
+    default:
+      return val;
+  }
+}
+
+function fromMillimeters(mm: number, unit: ScaleUnit): number {
+  switch (unit) {
+    case 'um':
+      return Number((mm * 1000).toFixed(1));
+    case 'cm':
+      return Number((mm * 0.1).toFixed(3));
+    case 'in':
+      return Number((mm / 25.4).toFixed(3));
+    case 'mils':
+      return Number(((mm / 25.4) * 1000).toFixed(1));
+    case 'mm':
+    default:
+      return Number(mm.toFixed(2));
+  }
+}
+
 export function RoiSelector({
   video,
   engineMode,
@@ -69,8 +101,10 @@ export function RoiSelector({
   const [draftRoi, setDraftRoi] = useState<RoiBox | null>(null);
   const [rulerPoints, setRulerPoints] = useState<[Point, Point] | null>(null);
   const [draftRulerEnd, setDraftRulerEnd] = useState<Point | null>(null);
-  const [realMm, setRealMm] = useState<number>(calibration?.real_mm ?? 24);
   const [scaleUnit, setScaleUnit] = useState<ScaleUnit>(calibration?.unit ?? 'mm');
+  const [realValue, setRealValue] = useState<number>(() =>
+    fromMillimeters(calibration?.real_mm ?? 24, calibration?.unit ?? 'mm'),
+  );
   const [brushAction, setBrushAction] = useState<'paint' | 'erase'>('paint');
   const [brushRadius, setBrushRadius] = useState<number>(4);
   const [isBrushing, setIsBrushing] = useState(false);
@@ -268,7 +302,7 @@ export function RoiSelector({
       const pxDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
       const midX = 0.5 * (x1 + x2);
       const midY = 0.5 * (y1 + y2) - 12;
-      const rLabel = `${pxDist.toFixed(1)}px = ${realMm}${scaleUnit}`;
+      const rLabel = `${pxDist.toFixed(1)}px = ${realValue} ${scaleUnit === 'um' ? 'µm' : scaleUnit}`;
       ctx.font = '600 10px ui-monospace, monospace';
       const m = ctx.measureText(rLabel);
       ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
@@ -370,7 +404,7 @@ export function RoiSelector({
     probePoints,
     motionAxisDeg,
     directionalMode,
-    realMm,
+    realValue,
     scaleUnit,
     canvasSize,
     imageReady,
@@ -550,7 +584,7 @@ export function RoiSelector({
       setRulerPoints([startPt, pt]);
       onCalibrationChange({
         px_distance: Number(dist.toFixed(2)),
-        real_mm: Math.max(0.05, realMm),
+        real_mm: Math.max(0.001, toMillimeters(realValue, scaleUnit)),
         unit: scaleUnit,
       });
     }
@@ -689,20 +723,24 @@ export function RoiSelector({
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor={rulerMmId} className="font-medium text-[var(--text-secondary)]">
-              Reference (mm eq):
+              Reference length ({scaleUnit === 'um' ? 'µm' : scaleUnit}):
             </label>
             <input
               id={rulerMmId}
               type="number"
-              min={0.05}
-              max={10000}
-              step={0.5}
-              value={realMm}
+              min={0.01}
+              max={100000}
+              step={scaleUnit === 'um' || scaleUnit === 'mils' ? 10 : 0.5}
+              value={realValue}
               onChange={(e) => {
-                const nextMm = Math.max(0.05, Number(e.target.value) || 1);
-                setRealMm(nextMm);
+                const nextVal = Math.max(0.01, Number(e.target.value) || 1);
+                setRealValue(nextVal);
                 if (calibration) {
-                  onCalibrationChange({ ...calibration, real_mm: nextMm, unit: scaleUnit });
+                  onCalibrationChange({
+                    ...calibration,
+                    real_mm: Math.max(0.001, toMillimeters(nextVal, scaleUnit)),
+                    unit: scaleUnit,
+                  });
                 }
               }}
               className="w-20 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"
@@ -712,9 +750,11 @@ export function RoiSelector({
               value={scaleUnit}
               onChange={(e) => {
                 const u = e.target.value as ScaleUnit;
+                const currentMm = Math.max(0.001, toMillimeters(realValue, scaleUnit));
                 setScaleUnit(u);
+                setRealValue(fromMillimeters(currentMm, u));
                 if (calibration) {
-                  onCalibrationChange({ ...calibration, unit: u });
+                  onCalibrationChange({ ...calibration, real_mm: currentMm, unit: u });
                 }
               }}
               className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"

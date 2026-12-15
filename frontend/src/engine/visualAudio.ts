@@ -55,10 +55,12 @@ export function playVibrationAudio(
   waveform: number[],
   fps: number,
   speedMultiplier = 10,
+  onEnded?: () => void,
 ): { stop: () => void; durationSec: number } {
   const sampleRate = 44100;
   const samples = prepareAudioSamples(waveform, fps, speedMultiplier, sampleRate);
   if (samples.length === 0 || typeof AudioContext === 'undefined') {
+    onEnded?.();
     return { stop: () => {}, durationSec: 0 };
   }
   const ctx = new AudioContext({ sampleRate });
@@ -68,14 +70,17 @@ export function playVibrationAudio(
   const src = ctx.createBufferSource();
   src.buffer = buffer;
   src.connect(ctx.destination);
+  let stoppedManually = false;
   src.onended = () => {
     void ctx.close().catch(() => {});
+    if (!stoppedManually) onEnded?.();
   };
   src.start();
 
   return {
     durationSec: Number((samples.length / sampleRate).toFixed(2)),
     stop: () => {
+      stoppedManually = true;
       try {
         src.stop();
       } catch {

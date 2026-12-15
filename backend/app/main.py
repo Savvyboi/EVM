@@ -246,6 +246,9 @@ def _process_job_worker(job_id: str, video_id: str, params: EVMParams) -> None:
             spectrum_method=params.spectrum_method,
             capture_fps_override=params.capture_fps_override,
             frame_timestamps=params.frame_timestamps,
+            audio_envelope=params.audio_envelope,
+            pcg_envelope=params.pcg_envelope,
+            impact_analysis=params.impact_analysis,
             brush_mask=params.brush_mask.model_dump() if params.brush_mask else None,
             probe_points=[p.model_dump() for p in params.probe_points]
             if params.probe_points

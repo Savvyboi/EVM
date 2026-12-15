@@ -61,12 +61,12 @@ export function SessionHistory({ refreshTrigger, onClose }: SessionHistoryProps)
 
   const stats = useMemo(() => {
     if (filtered.length === 0) return null;
-    const vals = filtered.map((s) => s.bpm ?? s.dominantHz);
+    const allHaveBpm = filtered.every((s) => s.bpm !== undefined);
+    const vals = filtered.map((s) => (allHaveBpm ? (s.bpm as number) : s.dominantHz));
     const min = Math.min(...vals);
     const max = Math.max(...vals);
     const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-    const isBpm = filtered.some((s) => s.bpm !== undefined);
-    return { min, avg, max, unit: isBpm ? 'BPM' : 'Hz', vals: vals.slice(0, 14).reverse() };
+    return { min, avg, max, unit: allHaveBpm ? 'BPM' : 'Hz', vals: vals.slice(0, 14).reverse() };
   }, [filtered]);
 
   const speechCtor =

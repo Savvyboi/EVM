@@ -234,14 +234,23 @@ export async function exportAnnotatedFramesToVideoBlob(
     const drawX = Math.floor((outW - width) / 2);
     ctx.drawImage(srcCanvas, drawX, 0);
 
-    // Tracked reticle overlay
+    // Tracked reticle overlay ([cx, cy, bw, bh, angle])
     if (boxes && boxes[t]) {
-      const [bx, by, bw, bh] = boxes[t];
+      const [cx, cy, bw, bh, angle] = boxes[t];
       ctx.save();
+      ctx.translate(drawX + cx, cy);
+      ctx.rotate(angle || 0);
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
-      ctx.strokeRect(drawX + bx, by, bw, bh);
+      ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(-6, 0);
+      ctx.lineTo(6, 0);
+      ctx.moveTo(0, -6);
+      ctx.lineTo(0, 6);
+      ctx.stroke();
       ctx.restore();
     }
 

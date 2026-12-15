@@ -67,6 +67,9 @@ class EVMConfig:
     spectrum_method: Literal["fft", "welch"] = "fft"
     capture_fps_override: float | None = None
     frame_timestamps: list[float] | None = None
+    audio_envelope: list[float] | None = None
+    pcg_envelope: list[float] | None = None
+    impact_analysis: bool = False
     brush_mask: dict | None = None
     probe_points: list[dict] | None = None
     calibration: dict | None = None
@@ -983,11 +986,12 @@ def _compute_spatial_maps(
     fps: float,
     f_low: float,
     f_high: float,
-) -> dict | None:
-    """Compute coarse spatial dominant-frequency and phase-offset maps relative to ref_waveform."""
+    audio_envelope: list[float] | None = None,
+) -> tuple[dict | None, list[float] | None, float | None]:
+    """Compute spatial dominant-frequency, phase-offset, and audio-visual coherence maps."""
     n_frames, h, w = stab_bgr_f32.shape[:3]
     if n_frames < 12 or h < 8 or w < 8 or fps <= 0:
-        return None
+        return None, None, None
 
     grid_w = min(40, max(12, w // 8))
     grid_h = min(30, max(10, h // 8))
@@ -1007,7 +1011,7 @@ def _compute_spatial_maps(
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(fps))
     in_band = (freqs >= max(0.05, f_low * 0.85)) & (freqs <= f_high * 1.15)
     if not np.any(in_band):
-        return None
+        return None, None, None
     band_idx = np.flatnonzero(in_band)
 
     ref_spec = np.fft.rfft(
@@ -1033,13 +1037,155 @@ def _compute_spatial_maps(
     max_amp = max(1e-8, max_amp)
     amp_norm = np.clip(amp_arr / max_amp, 0.0, 1.0)
 
-    return {
-        "grid_w": int(grid_w),
-        "grid_h": int(grid_h),
-        "dom_freq_hz": [round(float(f), 3) for f in dom_freq],
-        "amp_norm": [round(float(a), 3) for a in amp_norm],
-        "phase_offset_rad": [round(float(ph), 3) for ph in phase_offsets],
-    }
+    acoustic_grid: list[float] | None = None
+    acoustic_pct: float | None = None
+    if audio_envelope is not None and len(audio_envelope) == n_frames and n_frames >= 8:
+        aud = np.asarray(audio_envelope, dtype=np.float64)
+        aud_c = aud - float(np.mean(aud))
+        aud_norm = float(np.linalg.norm(aud_c))
+        if aud_norm > 1e-8:
+            bp_cells = apply_temporal_filter(
+                down.reshape(n_frames, grid_h * grid_w).astype(np.float32),
+                fps=fps,
+                f_low=max(0.05, f_low),
+                f_high=min(f_high, 0.45 * fps),
+                filter_type="butterworth",
+                axis=0,
+            )
+            # 3-frame sliding RMS envelope per cell
+            cell_env = np.abs(bp_cells).astype(np.float64)
+            if n_frames >= 3:
+                padded = np.pad(cell_env ** 2, ((1, 1), (0, 0)), mode="edge")
+                cell_env = np.sqrt((padded[:-2] + padded[1:-1] + padded[2:]) / 3.0)
+            cell_c = cell_env - np.mean(cell_env, axis=0, keepdims=True)
+            cell_norms = np.linalg.norm(cell_c, axis=0)
+            best_corr = np.zeros(grid_h * grid_w, dtype=np.float64)
+            for lag in (-2, -1, 0, 1, 2):
+                if lag < 0:
+                    dot = np.sum(cell_c[-lag:] * aud_c[: n_frames + lag, None], axis=0)
+                elif lag > 0:
+                    dot = np.sum(cell_c[: n_frames - lag] * aud_c[lag:, None], axis=0)
+                else:
+                    dot = np.sum(cell_c * aud_c[:, None], axis=0)
+                denom = np.maximum(1e-9, cell_norms * aud_norm)
+                corr = np.where(cell_norms > 1e-8, dot / denom, 0.0)
+                best_corr = np.maximum(best_corr, corr)
+            best_corr = np.clip(best_corr, 0.0, 1.0)
+            acoustic_grid = [round(float(v), 3) for v in best_corr]
+            acoustic_pct = round(float(np.percentile(best_corr, 95)) * 100.0, 1)
+
+    return (
+        {
+            "grid_w": int(grid_w),
+            "grid_h": int(grid_h),
+            "dom_freq_hz": [round(float(f), 3) for f in dom_freq],
+            "amp_norm": [round(float(a), 3) for a in amp_norm],
+            "phase_offset_rad": [round(float(ph), 3) for ph in phase_offsets],
+        },
+        acoustic_grid,
+        acoustic_pct,
+    )
+
+
+def _compute_ringdown_damping(
+    waveform: np.ndarray, fps: float, dominant_hz: float | None
+) -> tuple[float | None, float | None, list[float] | None]:
+    """Estimate viscous damping ratio zeta & decay time tau from post-impact ring-down."""
+    n = len(waveform)
+    if n < 10 or fps <= 0:
+        return None, None, None
+    abs_w = np.abs(waveform.astype(np.float64))
+    peak_idx = int(np.argmax(abs_w))
+    if abs_w[peak_idx] < 1e-8:
+        return None, None, None
+    half_w = max(1, int(round(0.35 * (fps / max(0.5, dominant_hz or 2.0)))))
+    env = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        i0 = max(0, i - half_w)
+        i1 = min(n, i + half_w + 1)
+        env[i] = float(np.sqrt(np.mean(abs_w[i0:i1] ** 2)))
+    search_end = min(n, peak_idx + half_w * 2 + 1)
+    env_pk_idx = peak_idx + int(np.argmax(env[peak_idx:search_end])) if search_end > peak_idx else peak_idx
+    env_pk = float(env[env_pk_idx])
+    xs: list[float] = []
+    ys: list[float] = []
+    for i in range(env_pk_idx, n):
+        if env[i] < env_pk * 0.08:
+            break
+        xs.append((i - env_pk_idx) / float(fps))
+        ys.append(float(np.log(max(1e-9, env[i]))))
+    if len(xs) < 4:
+        return None, None, None
+    slope, intercept = np.polyfit(np.asarray(xs), np.asarray(ys), 1)
+    if slope >= -1e-4:
+        return None, None, None
+    sigma = float(-slope)
+    tau = round(min(60.0, 1.0 / sigma), 3)
+    zeta = (
+        round(min(0.99, max(0.0005, sigma / (2.0 * np.pi * float(dominant_hz)))), 4)
+        if dominant_hz and dominant_hz > 0.2
+        else None
+    )
+    fit = [0.0] * n
+    for i in range(env_pk_idx, n):
+        dt = (i - env_pk_idx) / float(fps)
+        fit[i] = round(float(np.exp(intercept - sigma * dt)), 5)
+    return zeta, tau, fit
+
+
+def _compute_pcg_optical_fusion(
+    optical_wave: np.ndarray, pcg_envelope: list[float], fps: float
+) -> tuple[float | None, float | None, float | None]:
+    """Fuse cardiac PCG S1/S2 acoustic envelope with optical rPPG waveform for PTT & agreement."""
+    n = min(len(optical_wave), len(pcg_envelope))
+    if n < 16 or fps <= 4.0:
+        return None, None, None
+    f_lo = 0.65
+    f_hi = min(3.2, float(fps) * 0.44)
+    opt_bp = apply_temporal_filter(
+        optical_wave[:n, None].astype(np.float32),
+        fps=fps,
+        f_low=f_lo,
+        f_high=f_hi,
+        filter_type="butterworth",
+        axis=0,
+    )[:, 0].astype(np.float64)
+    pcg_bp = apply_temporal_filter(
+        np.asarray(pcg_envelope[:n], dtype=np.float32)[:, None],
+        fps=fps,
+        f_low=f_lo,
+        f_high=f_hi,
+        filter_type="butterworth",
+        axis=0,
+    )[:, 0].astype(np.float64)
+
+    n_fft = max(256, 1 << int(np.ceil(np.log2(n * 4))))
+    hann = np.hanning(n)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(fps))
+    in_cardiac = (freqs >= f_lo) & (freqs <= f_hi)
+    pcg_bpm: float | None = None
+    if np.any(in_cardiac):
+        c_idx = np.flatnonzero(in_cardiac)
+        mags = np.abs(np.fft.rfft(pcg_bp * hann, n=n_fft))
+        pk = int(c_idx[int(np.argmax(mags[c_idx]))])
+        if mags[pk] > 1e-8:
+            pcg_bpm = round(float(freqs[pk]) * 60.0, 1)
+
+    denom = float(np.linalg.norm(opt_bp) * np.linalg.norm(pcg_bp))
+    if denom < 1e-9:
+        return pcg_bpm, None, None
+    lag_min = max(1, int(round(0.04 * fps)))
+    lag_max = min(n // 3, max(lag_min + 1, int(round(0.42 * fps))))
+    best_lag = lag_min
+    best_corr = -1.0
+    for lag in range(lag_min, lag_max + 1):
+        corr = float(np.dot(opt_bp[lag:], pcg_bp[: n - lag])) / denom
+        if corr > best_corr:
+            best_corr = corr
+            best_lag = lag
+    ptt_ms = round((best_lag / float(fps)) * 1000.0, 1)
+    agreement_pct = round(min(100.0, max(0.0, best_corr * 100.0)), 1)
+    return pcg_bpm, ptt_ms, agreement_pct
 
 
 def _estimate_hrv_rmssd(bp_sig: np.ndarray, fps: float, peak_hz: float | None) -> float | None:
@@ -1424,9 +1570,31 @@ def _compute_signal_analysis(
         orbit_dx = [round(float(v), 5) for v in ou_x_bp]
         orbit_dy = [round(float(v), 5) for v in ou_y_bp]
 
-    spatial_maps = _compute_spatial_maps(
-        stab_bgr_f32, ref_waveform=bp_1d, fps=eff_fps, f_low=cfg.f_low, f_high=cfg.f_high
+    spatial_maps, acoustic_grid, acoustic_pct = _compute_spatial_maps(
+        stab_bgr_f32,
+        ref_waveform=bp_1d,
+        fps=eff_fps,
+        f_low=cfg.f_low,
+        f_high=cfg.f_high,
+        audio_envelope=cfg.audio_envelope,
     )
+    zeta_val: float | None = None
+    tau_val: float | None = None
+    ringdown_fit: list[float] | None = None
+    if cfg.impact_analysis or (
+        len(bp_1d) >= 24
+        and float(np.max(np.abs(bp_1d))) > float(np.std(bp_1d)) * 3.5
+        and float(np.std(bp_1d)) > 1e-7
+    ):
+        zeta_val, tau_val, ringdown_fit = _compute_ringdown_damping(bp_1d, eff_fps, peak_freq_hz)
+
+    pcg_bpm: float | None = None
+    ptt_ms: float | None = None
+    pcg_agreement_pct: float | None = None
+    if cfg.pcg_envelope is not None and len(cfg.pcg_envelope) == n_frames:
+        pcg_bpm, ptt_ms, pcg_agreement_pct = _compute_pcg_optical_fusion(
+            raw_for_bp, cfg.pcg_envelope, eff_fps
+        )
     spectrogram = _compute_stft_spectrogram(
         bp_1d, fps=eff_fps, f_high=cfg.f_high, max_freq_show=max_freq
     )
@@ -1491,6 +1659,20 @@ def _compute_signal_analysis(
         "probe_signals": probe_signals,
         "rppg_method_used": rppg_used,
         "skin_pixel_pct": skin_pct,
+        "acoustic_coherence_grid": acoustic_grid,
+        "acoustic_coherence_pct": acoustic_pct,
+        "audio_envelope": [round(float(v), 4) for v in cfg.audio_envelope]
+        if cfg.audio_envelope is not None and len(cfg.audio_envelope) == n_frames
+        else None,
+        "pcg_envelope": [round(float(v), 4) for v in cfg.pcg_envelope]
+        if cfg.pcg_envelope is not None and len(cfg.pcg_envelope) == n_frames
+        else None,
+        "damping_ratio_zeta": zeta_val,
+        "decay_time_s": tau_val,
+        "ringdown_fit": ringdown_fit,
+        "pcg_bpm": pcg_bpm,
+        "ptt_ms": ptt_ms,
+        "pcg_agreement_pct": pcg_agreement_pct,
     }
 
 

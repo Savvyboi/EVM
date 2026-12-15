@@ -112,6 +112,19 @@ export function HelpModal({ onClose }: HelpModalProps) {
                 readings to IndexedDB Session History.
               </p>
             </div>
+
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/40 p-3 sm:col-span-2">
+              <h3 className="mb-1 font-semibold text-[var(--text-primary)]">
+                Microphone &amp; Multi-Sensor Acoustic Fusion
+              </h3>
+              <p>
+                Enable <strong>Mic</strong> in Live Cam or tap <strong>Mic Tune</strong> in Controls to sample high-frequency
+                buzz/RPM via your microphone and lock onto stroboscopic alias frequencies. Arm the{' '}
+                <strong>Knock Trigger</strong> for ring-down modal damping (&zeta; &amp; &tau;), place an{' '}
+                <strong>Audio Probe</strong> crosshair to hear optical motion live, or inspect the{' '}
+                <strong>Acoustic Map</strong> &amp; <strong>PCG+rPPG Pulse Transit Time</strong> on captured clips.
+              </p>
+            </div>
           </div>
         </div>
       </div>

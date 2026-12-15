@@ -18,6 +18,13 @@ import {
   scaleCalibration,
   yiqFloat3ToRgba,
 } from '../evm';
+import {
+  computeAliasedFrequency,
+  computePcgOpticalFusion,
+  computeRingDownDamping,
+  detectMicPeakFrequency,
+  extractAudioEnvelopesForVideo,
+} from '../acousticEngine';
 import { encodeWavBlob, prepareAudioSamples } from '../visualAudio';
 import {
   clearSessions,
@@ -729,5 +736,100 @@ describe('Browser EVM Engine', () => {
     expect(list1[0].hrvRmssdMs).toBe(42.5);
     await deleteSession('sess-1');
     expect(await listSessions()).toHaveLength(0);
+  });
+
+  it('computes mic aliasing lock, acoustic envelopes, ring-down damping, PCG-rPPG fusion, and acoustic coherence map', () => {
+    // 1. Stroboscopic aliasing lock: 65 Hz source sampled at 30 fps -> |65 - 2*30| = 5.0 Hz
+    const alias = computeAliasedFrequency(65, 30);
+    expect(alias.isAliased).toBe(true);
+    expect(alias.aliasHz).toBeCloseTo(5.0, 2);
+    expect(alias.suggestedBand.f_low).toBeLessThan(5.0);
+    expect(alias.suggestedBand.f_high).toBeGreaterThan(5.0);
+
+    // 2. Mic FFT peak detector (bin spacing = 48000 / 4096 = 11.72 Hz; 10th bin = 117.19 Hz)
+    const mags = new Float32Array(2048).fill(0.01);
+    mags[9] = 0.2;
+    mags[10] = 1.0;
+    mags[11] = 0.2;
+    const micPk = detectMicPeakFrequency(mags, 48000, 4096, 10, 2000);
+    expect(micPk.peakHz).not.toBeNull();
+    expect(micPk.peakHz!).toBeCloseTo((10 * 48000) / 4096, 1);
+    expect(micPk.snrDb).toBeGreaterThan(15);
+
+    // 3. Extract acoustic & PCG envelopes from synthetic 8 kHz pulsed PCM (1.2 Hz beats at 70 Hz tone)
+    const sr = 8000;
+    const durSec = 4.0;
+    const pcm = new Float32Array(sr * durSec);
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / sr;
+      const beatEnv = Math.max(0, Math.sin(2 * Math.PI * 1.2 * t)) ** 6;
+      pcm[i] = beatEnv * Math.sin(2 * Math.PI * 70 * t);
+    }
+    const bundle = extractAudioEnvelopesForVideo(pcm, sr, durSec, 96);
+    expect(bundle.acousticEnvelope).toHaveLength(96);
+    expect(bundle.pcgEnvelope).toHaveLength(96);
+    expect(bundle.dominantAudioHz).toBeCloseTo(70, -1);
+
+    // 4. Ring-down damping ratio & decay time tau
+    const fps = 30;
+    const rdWave = Array.from({ length: 120 }, (_, i) => {
+      const t = i / fps;
+      if (i < 15) return 0;
+      const dt = (i - 15) / fps;
+      return Math.exp(-dt / 1.25) * Math.sin(2 * Math.PI * 3.0 * t);
+    });
+    const rd = computeRingDownDamping(rdWave, fps, 3.0);
+    expect(rd.decayTimeS).not.toBeNull();
+    expect(rd.decayTimeS!).toBeGreaterThan(0.7);
+    expect(rd.decayTimeS!).toBeLessThan(2.0);
+    expect(rd.dampingRatioZeta).not.toBeNull();
+    expect(rd.dampingRatioZeta!).toBeGreaterThan(0.01);
+
+    // 5. PCG + Optical rPPG fusion (~167 ms Pulse Transit Time = 5 frames @ 30 fps)
+    const pcgSig = Array.from({ length: 120 }, (_, i) => Math.sin(2 * Math.PI * 1.25 * (i / fps)));
+    const optSig = Array.from({ length: 120 }, (_, i) =>
+      Math.sin(2 * Math.PI * 1.25 * ((i - 5) / fps)),
+    );
+    const fusion = computePcgOpticalFusion(optSig, pcgSig, fps);
+    expect(fusion.pcgBpm).not.toBeNull();
+    expect(Math.abs(fusion.pcgBpm! - 75)).toBeLessThan(2.5);
+    expect(fusion.pttMs).toBeCloseTo(166.7, 0);
+    expect(fusion.agreementPct).toBeGreaterThan(80);
+
+    // 6. Pipeline integration + cache key invariance with audio_envelope, pcg_envelope & impact_analysis
+    const syn = generateSyntheticRgbaFrames({
+      durationSec: 4.0,
+      fps: 24,
+      width: 160,
+      height: 120,
+      signalType: 'motion',
+      shakeAmp: 0,
+      seed: 19,
+    });
+    const baseRun = makeBaseParams({
+      alpha: 15,
+      f_low: 1.5,
+      f_high: 2.5,
+      stabilize: false,
+    });
+    const kBase = buildStabilizationCacheKey('v1', baseRun, null);
+    const pipeParams = {
+      ...baseRun,
+      impact_analysis: true,
+      audio_envelope: Array.from({ length: syn.frameCount }, (_, i) =>
+        0.5 + 0.5 * Math.sin(2 * Math.PI * 2.0 * (i / syn.fps)),
+      ),
+      pcg_envelope: Array.from({ length: syn.frameCount }, (_, i) =>
+        Math.sin(2 * Math.PI * 1.2 * (i / syn.fps)),
+      ),
+    };
+    expect(buildStabilizationCacheKey('v1', pipeParams, null)).toBe(kBase);
+
+    const out = runBrowserEvmPipeline(syn.framesRgba, syn.width, syn.height, syn.fps, pipeParams);
+    const sa = out.metrics.signal_analysis!;
+    expect(sa.acoustic_coherence_grid?.length).toBe(24 * 18);
+    expect(sa.acoustic_coherence_pct).not.toBeNull();
+    expect(sa.ptt_ms).not.toBeNull();
+    expect(sa.pcg_bpm).not.toBeNull();
   });
 });

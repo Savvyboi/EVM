@@ -1,4 +1,5 @@
 import type { WorkerRequest, WorkerResponse } from '../engine/evm.worker';
+import { decodeVideoAudioTrack } from '../engine/acousticEngine';
 import { decodeVideoFile, frameRgbaToDataUrl, probeLocalVideoFile } from '../engine/videoDecode';
 
 export type EngineMode = 'browser' | 'server';
@@ -92,6 +93,16 @@ export interface SignalSpectrum {
   probe_signals?: ProbeSignal[] | null;
   rppg_method_used?: 'pos' | 'chrom' | 'yiq' | null;
   skin_pixel_pct?: number | null;
+  acoustic_coherence_grid?: number[];
+  acoustic_coherence_pct?: number | null;
+  audio_envelope?: number[];
+  pcg_envelope?: number[];
+  damping_ratio_zeta?: number | null;
+  decay_time_s?: number | null;
+  ringdown_fit?: number[];
+  pcg_bpm?: number | null;
+  ptt_ms?: number | null;
+  pcg_agreement_pct?: number | null;
 }
 
 export interface UploadResponse {
@@ -107,6 +118,10 @@ export interface UploadResponse {
   default_roi?: [number, number, number, number] | null;
   frame_timestamps?: number[];
   vfr_jitter_pct?: number;
+  audio_envelope?: number[];
+  pcg_envelope?: number[];
+  dominant_audio_hz?: number | null;
+  capture_trigger?: 'manual' | 'impact';
   // Populated in on-device browser engine mode
   browser_frames?: Uint8ClampedArray[];
   browser_width?: number;
@@ -136,6 +151,9 @@ export interface EVMParams {
   spectrum_method?: 'fft' | 'welch';
   capture_fps_override?: number | null;
   frame_timestamps?: number[] | null;
+  audio_envelope?: number[] | null;
+  pcg_envelope?: number[] | null;
+  impact_analysis?: boolean;
   brush_mask?: BrushMask | null;
   probe_points?: ProbePoint[];
   calibration?: ScaleCalibration | null;
@@ -348,6 +366,10 @@ export async function loadVideoInBrowser(
     onProgress: onDecodeProgress,
   });
 
+  const t0 = trim?.startTime ?? 0;
+  const t1 = trim?.endTime ?? t0 + decoded.durationSeconds;
+  const audioBundle = await decodeVideoAudioTrack(file, t0, t1, decoded.frameCount);
+
   return {
     video_id: `browser_${Date.now().toString(36)}`,
     filename: file.name,
@@ -360,6 +382,9 @@ export async function loadVideoInBrowser(
     original_url: '',
     frame_timestamps: decoded.frameTimestamps,
     vfr_jitter_pct: decoded.vfrJitterPct,
+    audio_envelope: audioBundle?.acousticEnvelope,
+    pcg_envelope: audioBundle?.pcgEnvelope,
+    dominant_audio_hz: audioBundle?.dominantAudioHz ?? null,
     browser_frames: decoded.framesRgba,
     browser_width: decoded.width,
     browser_height: decoded.height,
@@ -545,10 +570,12 @@ export function runEvmInBrowserWorker(
       width: video.browser_width,
       height: video.browser_height,
       fps: video.fps,
-      params:
-        video.frame_timestamps && !params.frame_timestamps
-          ? { ...params, frame_timestamps: video.frame_timestamps }
-          : params,
+      params: {
+        ...params,
+        frame_timestamps: params.frame_timestamps ?? video.frame_timestamps ?? undefined,
+        audio_envelope: params.audio_envelope ?? video.audio_envelope ?? undefined,
+        pcg_envelope: params.pcg_envelope ?? video.pcg_envelope ?? undefined,
+      },
       origSize: [video.width, video.height],
     };
     worker.postMessage(req, framesBuffers);

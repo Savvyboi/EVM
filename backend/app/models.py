@@ -20,6 +20,10 @@ class UploadResponse(BaseModel):
     default_roi: list[int] | None = None
     frame_timestamps: list[float] | None = None
     vfr_jitter_pct: float | None = None
+    audio_envelope: list[float] | None = None
+    pcg_envelope: list[float] | None = None
+    dominant_audio_hz: float | None = None
+    capture_trigger: Literal["manual", "impact"] | None = None
 
 
 class ProbePoint(BaseModel):
@@ -109,6 +113,16 @@ class SignalSpectrum(BaseModel):
     probe_signals: list[ProbeSignal] | None = None
     rppg_method_used: Literal["pos", "chrom", "yiq"] | None = None
     skin_pixel_pct: float | None = None
+    acoustic_coherence_grid: list[float] | None = None
+    acoustic_coherence_pct: float | None = None
+    audio_envelope: list[float] | None = None
+    pcg_envelope: list[float] | None = None
+    damping_ratio_zeta: float | None = None
+    decay_time_s: float | None = None
+    ringdown_fit: list[float] | None = None
+    pcg_bpm: float | None = None
+    ptt_ms: float | None = None
+    pcg_agreement_pct: float | None = None
 
 
 class EVMParams(BaseModel):
@@ -139,6 +153,9 @@ class EVMParams(BaseModel):
     spectrum_method: Literal["fft", "welch"] = "fft"
     capture_fps_override: float | None = Field(None, gt=1.0, le=1000.0)
     frame_timestamps: list[float] | None = None
+    audio_envelope: list[float] | None = None
+    pcg_envelope: list[float] | None = None
+    impact_analysis: bool = False
     brush_mask: BrushMask | None = None
     probe_points: list[ProbePoint] | None = None
     calibration: ScaleCalibration | None = None

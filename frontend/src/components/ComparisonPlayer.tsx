@@ -58,6 +58,7 @@ type ViewMode =
   | 'residual'
   | 'freq_map'
   | 'phase_map'
+  | 'acoustic_map'
   | 'kymograph'
   | 'heatmap'
   | 'ods_phase';
@@ -353,6 +354,67 @@ export function ComparisonPlayer({
     };
   }, [isBrowserFramesMode, fWidth, fHeight]);
 
+  const spatialMapCanvas = useMemo(() => {
+    const sa = metrics?.signal_analysis;
+    const sm = sa?.spatial_maps;
+    const isSpatial = viewMode === 'freq_map' || viewMode === 'phase_map' || viewMode === 'acoustic_map';
+    if (!sm || !isSpatial) return null;
+    if (viewMode === 'acoustic_map' && !sa?.acoustic_coherence_grid) return null;
+    const mapC = document.createElement('canvas');
+    mapC.width = sm.grid_w;
+    mapC.height = sm.grid_h;
+    const mCtx = mapC.getContext('2d');
+    if (!mCtx) return null;
+    const img = mCtx.createImageData(sm.grid_w, sm.grid_h);
+    const fSpan = Math.max(0.1, fHigh - fLow);
+    const acGrid = sa?.acoustic_coherence_grid ?? [];
+    for (let c = 0; c < sm.grid_w * sm.grid_h; c++) {
+      const amp = sm.amp_norm[c] ?? 0;
+      const o = c * 4;
+      if (viewMode === 'acoustic_map') {
+        const coh = acGrid[c] ?? 0;
+        const [r, g, b] = infernoColor(coh);
+        img.data[o] = r;
+        img.data[o + 1] = g;
+        img.data[o + 2] = b;
+        img.data[o + 3] = Math.round(35 + coh * 195);
+      } else if (viewMode === 'freq_map') {
+        const normF = Math.min(1, Math.max(0, ((sm.dom_freq_hz[c] ?? fLow) - fLow) / fSpan));
+        const [r, g, b] = infernoColor(normF);
+        img.data[o] = r;
+        img.data[o + 1] = g;
+        img.data[o + 2] = b;
+        img.data[o + 3] = Math.round(70 + amp * 150);
+      } else {
+        const phDeg = ((sm.phase_offset_rad[c] ?? 0) * 180) / Math.PI;
+        const ph = ((phDeg + 180) % 360 + 360) % 360;
+        const [r, g, b] = hsvToRgb(ph, 0.9, 0.95);
+        img.data[o] = r;
+        img.data[o + 1] = g;
+        img.data[o + 2] = b;
+        img.data[o + 3] = Math.round(65 + amp * 145);
+      }
+    }
+    mCtx.putImageData(img, 0, 0);
+    return mapC;
+  }, [metrics?.signal_analysis, viewMode, fLow, fHigh]);
+
+  useEffect(() => {
+    if (!isBrowserFramesMode && viewMode === 'kymograph') {
+      setViewMode('side_by_side');
+    } else if (
+      (viewMode === 'freq_map' || viewMode === 'phase_map') &&
+      !metrics?.signal_analysis?.spatial_maps
+    ) {
+      setViewMode('side_by_side');
+    } else if (
+      viewMode === 'acoustic_map' &&
+      !metrics?.signal_analysis?.acoustic_coherence_grid
+    ) {
+      setViewMode('side_by_side');
+    }
+  }, [isBrowserFramesMode, viewMode, metrics?.signal_analysis]);
+
   const drawBrowserFrameAt = useCallback(
     (frameIdx: number) => {
       if (!isBrowserFramesMode || !offscreenCanvases || totalFrames === 0) return;
@@ -447,45 +509,18 @@ export function ComparisonPlayer({
           hCtx.drawImage(offscreenCanvases.heatC, 0, 0);
           if (box) drawTrackingReticle(hCtx, box);
         }
-      } else if ((viewMode === 'freq_map' || viewMode === 'phase_map') && metrics?.signal_analysis?.spatial_maps) {
-        const sm = metrics.signal_analysis.spatial_maps;
+      } else if (
+        (viewMode === 'freq_map' || viewMode === 'phase_map' || viewMode === 'acoustic_map') &&
+        spatialMapCanvas
+      ) {
         const hCanvas = heatmapCanvasRef.current;
         const hCtx = hCanvas?.getContext('2d');
         if (hCtx) {
           hCtx.drawImage(magC, 0, 0);
-          const mapC = document.createElement('canvas');
-          mapC.width = sm.grid_w;
-          mapC.height = sm.grid_h;
-          const mCtx = mapC.getContext('2d');
-          if (mCtx) {
-            const img = mCtx.createImageData(sm.grid_w, sm.grid_h);
-            const fSpan = Math.max(0.1, fHigh - fLow);
-            for (let c = 0; c < sm.grid_w * sm.grid_h; c++) {
-              const amp = sm.amp_norm[c] ?? 0;
-              const o = c * 4;
-              if (viewMode === 'freq_map') {
-                const normF = Math.min(1, Math.max(0, ((sm.dom_freq_hz[c] ?? fLow) - fLow) / fSpan));
-                const [r, g, b] = infernoColor(normF);
-                img.data[o] = r;
-                img.data[o + 1] = g;
-                img.data[o + 2] = b;
-                img.data[o + 3] = Math.round(70 + amp * 150);
-              } else {
-                const phDeg = ((sm.phase_offset_rad[c] ?? 0) * 180) / Math.PI;
-                const ph = ((phDeg + 180) % 360 + 360) % 360;
-                const [r, g, b] = hsvToRgb(ph, 0.9, 0.95);
-                img.data[o] = r;
-                img.data[o + 1] = g;
-                img.data[o + 2] = b;
-                img.data[o + 3] = Math.round(65 + amp * 145);
-              }
-            }
-            mCtx.putImageData(img, 0, 0);
-            hCtx.save();
-            hCtx.imageSmoothingEnabled = true;
-            hCtx.drawImage(mapC, 0, 0, fWidth, fHeight);
-            hCtx.restore();
-          }
+          hCtx.save();
+          hCtx.imageSmoothingEnabled = true;
+          hCtx.drawImage(spatialMapCanvas, 0, 0, fWidth, fHeight);
+          hCtx.restore();
           if (box) drawTrackingReticle(hCtx, box);
           if (probes.length > 0) drawProbePins(hCtx, probes, pScaleX, pScaleY);
         }
@@ -567,7 +602,7 @@ export function ComparisonPlayer({
       residualColormap,
       kymoAxis,
       kymoSliceFrac,
-      metrics?.signal_analysis?.spatial_maps,
+      spatialMapCanvas,
       showTrackBox,
       trackedBoxes,
       probes,
@@ -671,7 +706,14 @@ export function ComparisonPlayer({
   useEffect(() => {
     if (isBrowserFramesMode) return;
     let rafId = 0;
-    const needsOverlayCanvas = viewMode === 'heatmap' || viewMode === 'ods_phase';
+    const needsOverlayCanvas =
+      viewMode === 'amplified' ||
+      viewMode === 'residual' ||
+      viewMode === 'freq_map' ||
+      viewMode === 'phase_map' ||
+      viewMode === 'acoustic_map' ||
+      viewMode === 'heatmap' ||
+      viewMode === 'ods_phase';
 
     const tickServer = () => {
       const v1 = origRef.current;
@@ -696,7 +738,44 @@ export function ComparisonPlayer({
             hCanvas.width = w;
             hCanvas.height = h;
           }
-          if (viewMode === 'ods_phase') {
+          if (viewMode === 'amplified') {
+            hCtx.drawImage(v2, 0, 0, w, h);
+          } else if (viewMode === 'residual') {
+            for (let i = 0; i < d1.length; i += 4) {
+              const dr = (d2[i] - d1[i]) * residualGain;
+              const dg = (d2[i + 1] - d1[i + 1]) * residualGain;
+              const db = (d2[i + 2] - d1[i + 2]) * residualGain;
+              const lum = 0.299 * dr + 0.587 * dg + 0.114 * db;
+              if (residualColormap === 'gray') {
+                const v = Math.min(255, Math.max(0, Math.round(128 + lum)));
+                o[i] = v;
+                o[i + 1] = v;
+                o[i + 2] = v;
+              } else {
+                const mag = Math.min(1, Math.abs(lum) / 96);
+                if (lum >= 0) {
+                  o[i] = 24;
+                  o[i + 1] = Math.round(40 + 185 * mag);
+                  o[i + 2] = Math.round(80 + 175 * mag);
+                } else {
+                  o[i] = Math.round(80 + 175 * mag);
+                  o[i + 1] = Math.round(32 + 95 * (1 - mag));
+                  o[i + 2] = Math.round(60 + 110 * mag);
+                }
+              }
+              o[i + 3] = 255;
+            }
+            hCtx.putImageData(outImg, 0, 0);
+          } else if (
+            (viewMode === 'freq_map' || viewMode === 'phase_map' || viewMode === 'acoustic_map') &&
+            spatialMapCanvas
+          ) {
+            hCtx.drawImage(v2, 0, 0, w, h);
+            hCtx.save();
+            hCtx.imageSmoothingEnabled = true;
+            hCtx.drawImage(spatialMapCanvas, 0, 0, w, h);
+            hCtx.restore();
+          } else if (viewMode === 'ods_phase') {
             fillOdsPhasePixels(d1, d2, o);
             hCtx.putImageData(outImg, 0, 0);
             drawOdsQuiverArrows(d1, d2, w, h, hCtx);
@@ -726,7 +805,7 @@ export function ComparisonPlayer({
       rafId = requestAnimationFrame(tickServer);
     }
     return () => cancelAnimationFrame(rafId);
-  }, [isBrowserFramesMode, isPlaying, viewMode, serverHeatScratch]);
+  }, [isBrowserFramesMode, isPlaying, viewMode, serverHeatScratch, residualGain, residualColormap, spatialMapCanvas]);
 
   useEffect(() => {
     desiredTimeRef.current = 0;
@@ -921,13 +1000,12 @@ export function ComparisonPlayer({
       return;
     }
     if (!audioWaveSource) return;
-    const ctrl = playVibrationAudio(audioWaveSource, effectiveSignalFps, audioSpeed);
-    audioStopRef.current = ctrl.stop;
     setIsPlayingAudio(true);
-    window.setTimeout(() => {
+    const ctrl = playVibrationAudio(audioWaveSource, effectiveSignalFps, audioSpeed, () => {
       setIsPlayingAudio(false);
       audioStopRef.current = null;
-    }, Math.max(300, Math.round(ctrl.durationSec * 1000) + 120));
+    });
+    audioStopRef.current = ctrl.stop;
   };
 
   const handleExportWav = () => {
@@ -1026,6 +1104,9 @@ export function ComparisonPlayer({
                       { id: 'freq_map' as const, label: 'Freq Map', icon: MapIcon },
                       { id: 'phase_map' as const, label: 'Phase Map', icon: Activity },
                     ]
+                  : []),
+                ...(metrics?.signal_analysis?.acoustic_coherence_grid
+                  ? [{ id: 'acoustic_map' as const, label: 'Acoustic Map', icon: Volume2 }]
                   : []),
                 ...(isBrowserFramesMode
                   ? [{ id: 'kymograph' as const, label: 'Kymograph', icon: Columns2 }]
@@ -1318,7 +1399,9 @@ export function ComparisonPlayer({
                     ? `Spatial Dominant Frequency (${fLow.toFixed(1)}–${fHigh.toFixed(1)} Hz)`
                     : viewMode === 'phase_map'
                       ? 'Spatial Phase Lag Distribution (-180° to +180°)'
-                      : viewMode === 'kymograph'
+                      : viewMode === 'acoustic_map'
+                        ? 'Pocket Acoustic Camera (Audio–Visual Sound Source Coherence)'
+                        : viewMode === 'kymograph'
                         ? `Interactive Kymograph Slice (${kymoAxis === 'horizontal' ? 'Row Y' : 'Col X'} = ${Math.round(kymoSliceFrac * 100)}%)`
                         : viewMode === 'amplified'
                           ? 'Magnified Full Frame'
@@ -1616,6 +1699,30 @@ export function ComparisonPlayer({
             {metrics?.signal_analysis?.snr_db != null && (
               <span className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono font-semibold text-[var(--text-secondary)]">
                 SNR {metrics.signal_analysis.snr_db.toFixed(1)} dB
+              </span>
+            )}
+            {metrics?.signal_analysis?.acoustic_coherence_pct != null && (
+              <span className="rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 font-mono font-semibold text-amber-300">
+                Acoustic Sync {metrics.signal_analysis.acoustic_coherence_pct.toFixed(0)}%
+              </span>
+            )}
+            {metrics?.signal_analysis?.decay_time_s != null && (
+              <span className="rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-mono font-semibold text-emerald-300">
+                {metrics.signal_analysis.damping_ratio_zeta != null
+                  ? `Damping ζ=${metrics.signal_analysis.damping_ratio_zeta.toFixed(4)} · `
+                  : 'Decay '}
+                &tau;={metrics.signal_analysis.decay_time_s.toFixed(2)}s
+              </span>
+            )}
+            {metrics?.signal_analysis?.ptt_ms != null && (
+              <span className="rounded-lg border border-fuchsia-500/35 bg-fuchsia-500/15 px-2.5 py-1 font-mono font-semibold text-fuchsia-300">
+                PCG Fusion: PTT {metrics.signal_analysis.ptt_ms.toFixed(0)} ms
+                {metrics.signal_analysis.pcg_bpm != null
+                  ? ` · ${metrics.signal_analysis.pcg_bpm.toFixed(0)} BPM`
+                  : ''}
+                {metrics.signal_analysis.pcg_agreement_pct != null
+                  ? ` · ${metrics.signal_analysis.pcg_agreement_pct.toFixed(0)}%`
+                  : ''}
               </span>
             )}
           </div>

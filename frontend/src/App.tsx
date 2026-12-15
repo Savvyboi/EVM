@@ -96,41 +96,41 @@ export default function App() {
   const comparisonRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    let active = true;
+    let cancelled = false;
+    let resolvedEngineMode: EngineMode = engineMode;
     detectEngineMode().then((res) => {
-      if (!active) return;
-      setEngineMode(res.mode);
-      setServerAvailable(res.serverAvailable);
+      if (!cancelled) {
+        resolvedEngineMode = res.mode;
+        setEngineMode(res.mode);
+        setServerAvailable(res.serverAvailable);
+      }
+
+      if (typeof window === 'undefined' || !('caches' in window)) return;
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('shared-video') !== '1') return;
+
+      url.searchParams.delete('shared-video');
+      window.history.replaceState({}, '', url.toString());
+
+      void (async () => {
+        try {
+          const cache = await caches.open('evm-share-target');
+          const cachedRes = await cache.match('./shared-video');
+          if (!cachedRes || cancelled) return;
+          const blob = await cachedRes.blob();
+          const rawName = cachedRes.headers.get('X-File-Name');
+          const fname = rawName ? decodeURIComponent(rawName) : 'shared-video.mp4';
+          await cache.delete('./shared-video');
+          const file = new File([blob], fname, { type: blob.type || 'video/mp4' });
+          await handleUploadFile(file, resolvedEngineMode);
+        } catch {
+          // Ignore shared cache errors
+        }
+      })();
     });
     return () => {
-      active = false;
+      cancelled = true;
     };
-  }, []);
-
-  // PWA Share Target: consume shared mobile video if ?shared-video=1
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('caches' in window)) return;
-    const url = new URL(window.location.href);
-    if (url.searchParams.get('shared-video') !== '1') return;
-
-    url.searchParams.delete('shared-video');
-    window.history.replaceState({}, '', url.toString());
-
-    void (async () => {
-      try {
-        const cache = await caches.open('evm-share-target');
-        const res = await cache.match('./shared-video');
-        if (!res) return;
-        const blob = await res.blob();
-        const rawName = res.headers.get('X-File-Name');
-        const fname = rawName ? decodeURIComponent(rawName) : 'shared-video.mp4';
-        await cache.delete('./shared-video');
-        const file = new File([blob], fname, { type: blob.type || 'video/mp4' });
-        await handleUploadFile(file);
-      } catch {
-        // Ignore shared cache errors
-      }
-    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -214,15 +214,17 @@ export default function App() {
   const decodeClipNow = async (
     file: File,
     trim?: { startTime: number; endTime: number },
+    modeOverride?: EngineMode,
   ) => {
+    const activeMode = modeOverride ?? engineMode;
     setError(null);
     setIsLoadingVideo(true);
     setLoadingLabel(
-      engineMode === 'browser' ? `Decoding ${file.name} on device...` : `Uploading ${file.name}...`,
+      activeMode === 'browser' ? `Decoding ${file.name} on device...` : `Uploading ${file.name}...`,
     );
     try {
       const uploaded =
-        engineMode === 'browser'
+        activeMode === 'browser'
           ? await loadVideoInBrowser(
               file,
               (pct) => setLoadingLabel(`Decoding ${file.name} on device (${pct}%)...`),
@@ -251,9 +253,10 @@ export default function App() {
     }
   };
 
-  const handleUploadFile = async (file: File) => {
+  const handleUploadFile = async (file: File, modeOverride?: EngineMode) => {
+    const activeMode = modeOverride ?? engineMode;
     setError(null);
-    if (engineMode === 'browser') {
+    if (activeMode === 'browser') {
       try {
         const probed = await probeLocalVideoFile(file);
         if (probed.duration > 6.5) {
@@ -271,7 +274,7 @@ export default function App() {
         // Fallback to direct decode attempt
       }
     }
-    await decodeClipNow(file);
+    await decodeClipNow(file, undefined, activeMode);
   };
 
   const handleLoadDemo = async (signalType: 'motion' | 'color' | 'moving_arm') => {
@@ -468,6 +471,11 @@ export default function App() {
       browser_frames: clip.frames,
       browser_width: clip.width,
       browser_height: clip.height,
+      frame_timestamps: clip.frameTimestamps,
+      audio_envelope: clip.audioEnvelope,
+      pcg_envelope: clip.pcgEnvelope,
+      dominant_audio_hz: clip.dominantAudioHz ?? null,
+      capture_trigger: clip.captureTrigger,
       default_roi: clip.defaultRoi,
     };
 
@@ -489,6 +497,7 @@ export default function App() {
         chrom_attenuation: 1.0,
         stabilize: true,
         tracking_mode: clip.defaultRoi ? 'object_track' : 'global',
+        impact_analysis: false,
         roi: clip.defaultRoi ?? null,
       });
     } else if (clip.preset === 'breathing') {
@@ -500,6 +509,7 @@ export default function App() {
         ...band,
         filter_type: 'butterworth',
         chrom_attenuation: 0.1,
+        impact_analysis: false,
         roi: clip.defaultRoi ?? null,
       });
     } else {
@@ -511,6 +521,7 @@ export default function App() {
         ...band,
         filter_type: 'butterworth',
         chrom_attenuation: 0.1,
+        impact_analysis: clip.captureTrigger === 'impact',
         roi: clip.defaultRoi ?? null,
       });
     }

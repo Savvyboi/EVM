@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,12 +6,14 @@ import {
   Compass,
   Hand,
   Loader2,
+  Mic,
   Play,
   SlidersHorizontal,
   Sparkles,
   Waves,
 } from 'lucide-react';
 import type { EngineMode, EVMParams, JobStatusResponse, UploadResponse } from '../api/client';
+import { LiveMicAnalyzer } from '../engine/acousticEngine';
 
 interface ControlPanelProps {
   video: UploadResponse;
@@ -133,6 +135,7 @@ function clampPresetFrequencies(
 
 function getStrengthBadge(alpha: number): string {
   if (alpha < 0) return 'Attenuate';
+  if (alpha === 0) return 'Bypass';
   if (alpha < 18) return 'Subtle';
   if (alpha <= 45) return 'Medium';
   return 'Strong';
@@ -153,6 +156,67 @@ export function ControlPanel({
   const effectiveFps = params.capture_fps_override ?? video.fps;
   const nyquist = Math.max(0.5, effectiveFps / 2);
   const maxFreqSlider = Math.max(0.5, Number((nyquist - 0.05).toFixed(2)));
+
+  const [isMicTuning, setIsMicTuning] = useState(false);
+  const [micTuneNote, setMicTuneNote] = useState<string | null>(null);
+  const micTuneRef = useRef<LiveMicAnalyzer | null>(null);
+
+  useEffect(() => {
+    return () => {
+      micTuneRef.current?.stop();
+      micTuneRef.current = null;
+    };
+  }, []);
+
+  const handleMicTune = async () => {
+    if (isMicTuning) {
+      micTuneRef.current?.stop();
+      micTuneRef.current = null;
+      setIsMicTuning(false);
+      return;
+    }
+    setMicTuneNote(null);
+    const mic = new LiveMicAnalyzer();
+    const ok = await mic.start();
+    if (!ok) {
+      setMicTuneNote('Microphone permission denied or unavailable.');
+      return;
+    }
+    micTuneRef.current = mic;
+    setIsMicTuning(true);
+    let bestSnap = mic.sampleStatus(effectiveFps);
+    const started = performance.now();
+    const poll = () => {
+      if (!micTuneRef.current) return;
+      const s = mic.sampleStatus(effectiveFps);
+      if (s.peakHz !== null && s.snrDb >= bestSnap.snrDb) {
+        bestSnap = s;
+      }
+      if (performance.now() - started >= 1800) {
+        mic.stop();
+        micTuneRef.current = null;
+        setIsMicTuning(false);
+        if (bestSnap.peakHz !== null && bestSnap.suggestedBand) {
+          onChange({
+            ...params,
+            mode: 'motion',
+            f_low: bestSnap.suggestedBand.f_low,
+            f_high: bestSnap.suggestedBand.f_high,
+          });
+          setMicTuneNote(
+            bestSnap.isAliased
+              ? `Mic ${bestSnap.peakHz} Hz → Alias ${bestSnap.aliasHz} Hz @ ${effectiveFps.toFixed(0)}fps`
+              : `Mic ${bestSnap.peakHz} Hz (in-band)`,
+          );
+        } else {
+          setMicTuneNote('No steady tonal peak detected — try closer to source.');
+        }
+        return;
+      }
+      window.setTimeout(poll, 160);
+    };
+    window.setTimeout(poll, 220);
+  };
 
   const matchedGoal = GOAL_CHIPS.find((goal) => {
     const clamped = clampPresetFrequencies(goal.f_low, goal.f_high, nyquist);
@@ -176,11 +240,13 @@ export function ControlPanel({
   const handleGoalClick = (goal: GoalChip) => {
     const { f_low, f_high } = clampPresetFrequencies(goal.f_low, goal.f_high, nyquist);
     const nextTracking =
-      goal.tracking_mode === 'object_track' && params.roi !== null
-        ? 'object_track'
-        : params.roi !== null && params.tracking_mode === 'object_track'
-          ? 'object_track'
-          : goal.tracking_mode ?? params.tracking_mode;
+      params.roi !== null
+        ? goal.tracking_mode ?? params.tracking_mode
+        : goal.tracking_mode === 'object_track'
+          ? 'global'
+          : params.tracking_mode === 'object_track' || params.tracking_mode === 'roi_crop'
+            ? 'global'
+            : goal.tracking_mode ?? params.tracking_mode;
 
     onChange({
       ...params,
@@ -382,26 +448,45 @@ export function ControlPanel({
 
       {/* Essential Control 2: Auto-clamping Frequency Band + Auto-Detect */}
       <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-[var(--text-secondary)]">
             Frequency Band
           </span>
-          {onAutoDetectBand && (
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              disabled={isAutoDetecting || isProcessing}
-              onClick={onAutoDetectBand}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-color)] transition hover:border-[var(--accent-color)] disabled:opacity-50"
+              disabled={isProcessing}
+              onClick={() => void handleMicTune()}
+              title="Sample mic for 2s to detect sound/RPM and lock stroboscopic alias band"
+              className={`inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                isMicTuning
+                  ? 'border-rose-500 bg-rose-500/20 text-rose-400'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--accent-color)] hover:border-[var(--accent-color)]'
+              }`}
             >
-              {isAutoDetecting ? (
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="h-3 w-3" aria-hidden="true" />
-              )}
-              Auto-Detect Hz
+              <Mic className="h-3 w-3" aria-hidden="true" />
+              {isMicTuning ? 'Listening...' : 'Mic Tune'}
             </button>
-          )}
+            {onAutoDetectBand && (
+              <button
+                type="button"
+                disabled={isAutoDetecting || isProcessing}
+                onClick={onAutoDetectBand}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-color)] transition hover:border-[var(--accent-color)] disabled:opacity-50"
+              >
+                {isAutoDetecting ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                )}
+                Auto-Detect Hz
+              </button>
+            )}
+          </div>
         </div>
+        {micTuneNote && (
+          <p className="font-mono text-[11px] text-[var(--text-secondary)]">{micTuneNote}</p>
+        )}
 
         <div className="grid grid-cols-2 gap-3">
           <div className="flex flex-col gap-1.5">
@@ -789,21 +874,39 @@ export function ControlPanel({
             </label>
 
             {params.mode === 'motion' && (
-              <label
-                htmlFor={`${baseId}-deblock`}
-                className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
-              >
-                <input
-                  id={`${baseId}-deblock`}
-                  type="checkbox"
-                  className="visually-hidden h-4 w-4"
-                  checked={params.deblock_denoise ?? true}
-                  onChange={(e) =>
-                    onChange({ ...params, deblock_denoise: e.target.checked })
-                  }
-                />
-                <span>Compression Deblock &amp; Noise-Floor Gate</span>
-              </label>
+              <>
+                <label
+                  htmlFor={`${baseId}-deblock`}
+                  className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+                >
+                  <input
+                    id={`${baseId}-deblock`}
+                    type="checkbox"
+                    className="visually-hidden h-4 w-4"
+                    checked={params.deblock_denoise ?? true}
+                    onChange={(e) =>
+                      onChange({ ...params, deblock_denoise: e.target.checked })
+                    }
+                  />
+                  <span>Compression Deblock &amp; Noise-Floor Gate</span>
+                </label>
+
+                <label
+                  htmlFor={`${baseId}-impact`}
+                  className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+                >
+                  <input
+                    id={`${baseId}-impact`}
+                    type="checkbox"
+                    className="visually-hidden h-4 w-4"
+                    checked={params.impact_analysis ?? false}
+                    onChange={(e) =>
+                      onChange({ ...params, impact_analysis: e.target.checked })
+                    }
+                  />
+                  <span>Impact / Ring-Down Damping (&zeta; &amp; &tau;)</span>
+                </label>
+              </>
             )}
 
             {params.stabilize && (

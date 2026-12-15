@@ -57,6 +57,9 @@ export function SignalChart({
     probe_signals,
     rppg_method_used,
     skin_pixel_pct,
+    audio_envelope,
+    pcg_envelope,
+    ringdown_fit,
   } = analysis;
 
   const [chartView, setChartView] = useState<ChartView>('overview');
@@ -190,6 +193,14 @@ export function SignalChart({
     return pairs;
   }, [activeFreqs, activeMags, viewMaxF]);
 
+  const orbitExtentPx = useMemo(() => {
+    if (!hasOrbit || !orbit_dx || !orbit_dy) return 0;
+    let m = 0;
+    for (let i = 0; i < orbit_dx.length; i++) m = Math.max(m, Math.hypot(orbit_dx[i], orbit_dy[i]));
+    return m;
+  }, [hasOrbit, orbit_dx, orbit_dy]);
+  const calOrbit = scaleCalibration(orbitExtentPx, calibration);
+
   if (waveform.length < 2) return null;
 
   const wW = 360;
@@ -230,14 +241,6 @@ export function SignalChart({
 
   const probes = probe_signals ?? [];
   const specMaxF = spectrogram ? spectrogram.freqs[spectrogram.freqs.length - 1] || maxFBase : maxFBase;
-
-  const orbitExtentPx = useMemo(() => {
-    if (!hasOrbit || !orbit_dx || !orbit_dy) return 0;
-    let m = 0;
-    for (let i = 0; i < orbit_dx.length; i++) m = Math.max(m, Math.hypot(orbit_dx[i], orbit_dy[i]));
-    return m;
-  }, [hasOrbit, orbit_dx, orbit_dy]);
-  const calOrbit = scaleCalibration(orbitExtentPx, calibration);
 
   return (
     <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 p-3.5">
@@ -392,6 +395,54 @@ export function SignalChart({
                   />
                 );
               })}
+              {audio_envelope && audio_envelope.length >= 2 && (
+                <polyline
+                  fill="none"
+                  stroke="#fbbf24"
+                  strokeOpacity={0.65}
+                  strokeWidth={1.25}
+                  strokeDasharray="3 2"
+                  points={audio_envelope
+                    .map((v, i) => {
+                      const x = padX + (i / Math.max(1, audio_envelope.length - 1)) * (wW - 2 * padX);
+                      const y = wH - padY - Math.min(1, Math.max(0, v)) * (wH - 2 * padY);
+                      return `${x.toFixed(1)},${y.toFixed(1)}`;
+                    })
+                    .join(' ')}
+                />
+              )}
+              {pcg_envelope && pcg_envelope.length >= 2 && (
+                <polyline
+                  fill="none"
+                  stroke="#f472b6"
+                  strokeOpacity={0.7}
+                  strokeWidth={1.25}
+                  strokeDasharray="2 2"
+                  points={pcg_envelope
+                    .map((v, i) => {
+                      const x = padX + (i / Math.max(1, pcg_envelope.length - 1)) * (wW - 2 * padX);
+                      const y = wH - padY - Math.min(1, Math.max(0, v)) * (wH - 2 * padY);
+                      return `${x.toFixed(1)},${y.toFixed(1)}`;
+                    })
+                    .join(' ')}
+                />
+              )}
+              {ringdown_fit && ringdown_fit.length >= 2 && (
+                <polyline
+                  fill="none"
+                  stroke="#34d399"
+                  strokeWidth={1.4}
+                  strokeDasharray="4 2"
+                  points={ringdown_fit
+                    .map((v, i) => {
+                      const maxFit = Math.max(1e-6, ...ringdown_fit);
+                      const x = padX + ((times[i] ?? 0) / tMax) * (wW - 2 * padX);
+                      const y = wH - padY - Math.min(1, v / maxFit) * (wH - 2 * padY);
+                      return `${x.toFixed(1)},${y.toFixed(1)}`;
+                    })
+                    .join(' ')}
+                />
+              )}
               <line x1={playX} y1={4} x2={playX} y2={wH - 4} stroke="#22c55e" strokeWidth={1.5} />
               {hoverWaveIdx !== null && (
                 <circle
