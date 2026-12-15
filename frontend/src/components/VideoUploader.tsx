@@ -82,9 +82,29 @@ export function VideoUploader({
 
   if (pendingTrim) {
     const maxStart = Math.max(0, Number((pendingTrim.duration - 1.0).toFixed(1)));
-    const safeLen = Math.min(6.0, Number((pendingTrim.duration - trimStart).toFixed(1)));
+    const safeLen = Math.min(6.0, Number((pendingTrim.duration - trimStart).toFixed(3)));
     const actualLen = Math.min(trimLen, safeLen);
-    const endTime = Number((trimStart + actualLen).toFixed(1));
+    const endTime = Number((trimStart + actualLen).toFixed(3));
+    const estFps = 30;
+    const stepSec = 1 / estFps;
+    const totalFrames = Math.max(1, Math.round(pendingTrim.duration * estFps));
+    const inFrame = Math.round(trimStart * estFps);
+    const outFrame = Math.round(endTime * estFps);
+
+    const stepIn = (deltaFrames: number) => {
+      const next = Math.max(0, Math.min(maxStart, Number((trimStart + deltaFrames * stepSec).toFixed(3))));
+      setTrimStart(next);
+      if (trimVideoRef.current) trimVideoRef.current.currentTime = next;
+    };
+
+    const stepOut = (deltaFrames: number) => {
+      const nextLen = Math.max(
+        1.0,
+        Math.min(Math.max(1.0, safeLen), Number((actualLen + deltaFrames * stepSec).toFixed(3))),
+      );
+      setTrimLen(nextLen);
+      if (trimVideoRef.current) trimVideoRef.current.currentTime = Math.min(pendingTrim.duration, trimStart + nextLen);
+    };
 
     return (
       <section
@@ -99,7 +119,7 @@ export function VideoUploader({
             </h2>
           </div>
           <span className="font-mono text-xs text-[var(--text-muted)]">
-            Total {pendingTrim.duration.toFixed(1)}s
+            Frames {inFrame}–{outFrame} / {totalFrames} ({pendingTrim.duration.toFixed(1)}s @ {estFps}fps grid)
           </span>
         </div>
 
@@ -116,16 +136,34 @@ export function VideoUploader({
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between text-xs">
               <label htmlFor={`${trimId}-start`} className="font-medium text-[var(--text-secondary)]">
-                Start Time
+                Start Time (In)
               </label>
-              <span className="font-mono font-semibold">{trimStart.toFixed(1)}s</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => stepIn(-1)}
+                  className="cursor-pointer rounded border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-1.5 py-0.5 font-mono text-[10px] hover:border-[var(--accent-color)]"
+                  title="Step In-point back 1 frame"
+                >
+                  -1f
+                </button>
+                <span className="font-mono font-semibold">{trimStart.toFixed(2)}s</span>
+                <button
+                  type="button"
+                  onClick={() => stepIn(1)}
+                  className="cursor-pointer rounded border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-1.5 py-0.5 font-mono text-[10px] hover:border-[var(--accent-color)]"
+                  title="Step In-point forward 1 frame"
+                >
+                  +1f
+                </button>
+              </div>
             </div>
             <input
               id={`${trimId}-start`}
               type="range"
               min={0}
               max={maxStart}
-              step={0.2}
+              step={0.05}
               value={trimStart}
               onChange={(e) => setTrimStart(Number(e.target.value))}
               className="w-full"
@@ -137,16 +175,34 @@ export function VideoUploader({
               <label htmlFor={`${trimId}-len`} className="font-medium text-[var(--text-secondary)]">
                 Clip Length (max 6s)
               </label>
-              <span className="font-mono font-semibold">
-                {actualLen.toFixed(1)}s ({trimStart.toFixed(1)}–{endTime.toFixed(1)}s)
-              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => stepOut(-1)}
+                  className="cursor-pointer rounded border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-1.5 py-0.5 font-mono text-[10px] hover:border-[var(--accent-color)]"
+                  title="Step Out-point back 1 frame"
+                >
+                  -1f
+                </button>
+                <span className="font-mono font-semibold">
+                  {actualLen.toFixed(2)}s ({trimStart.toFixed(1)}–{endTime.toFixed(1)}s)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => stepOut(1)}
+                  className="cursor-pointer rounded border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-1.5 py-0.5 font-mono text-[10px] hover:border-[var(--accent-color)]"
+                  title="Step Out-point forward 1 frame"
+                >
+                  +1f
+                </button>
+              </div>
             </div>
             <input
               id={`${trimId}-len`}
               type="range"
               min={1.0}
               max={Math.max(1.0, safeLen)}
-              step={0.2}
+              step={0.05}
               value={actualLen}
               onChange={(e) => setTrimLen(Number(e.target.value))}
               className="w-full"

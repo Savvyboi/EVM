@@ -4,7 +4,8 @@
  */
 
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import type { JobMetrics } from '../api/client';
+import type { JobMetrics, ScaleCalibration } from '../api/client';
+import { scaleCalibration } from './evm';
 
 export interface ExportedVideo {
   blob: Blob;
@@ -176,8 +177,13 @@ export async function exportAnnotatedFramesToVideoBlob(
   fps: number,
   metrics: JobMetrics | null,
   origSize?: [number, number],
+  calibration?: ScaleCalibration | null,
+  includeHud = true,
 ): Promise<ExportedVideo> {
-  const barH = 72;
+  if (!includeHud) {
+    return exportFramesToVideoBlob(framesRgba, width, height, fps);
+  }
+  const barH = 76;
   const outW = Math.max(320, width % 2 === 0 ? width : width + 1);
   const outH = (height % 2 === 0 ? height : height + 1) + barH;
 
@@ -197,10 +203,26 @@ export async function exportAnnotatedFramesToVideoBlob(
   const analysis = metrics?.signal_analysis ?? null;
   const wave = analysis?.waveform ?? [];
   const probes = analysis?.probe_signals ?? [];
+  const boxes = metrics?.tracked_boxes ?? null;
   const wMin = wave.length > 0 ? Math.min(...wave) : -1;
   const wMax = wave.length > 0 ? Math.max(...wave) : 1;
   const wSpan = Math.max(1e-6, wMax - wMin);
   const effFps = metrics?.effective_fps ?? fps;
+  const refW = origSize ? origSize[0] : (metrics?.processed_width ?? width);
+  const refH = origSize ? origSize[1] : (metrics?.processed_height ?? height);
+  const sx = width / Math.max(1, refW);
+  const sy = height / Math.max(1, refH);
+
+  // Compute clean scale bar length in pixels
+  let scaleBarPx = 0;
+  let scaleBarLabel = '';
+  if (calibration && calibration.px_distance > 1e-3 && calibration.real_mm > 0) {
+    const pxScaled = calibration.px_distance * 0.5 * (sx + sy);
+    const barPx = Math.max(24, Math.min(Math.round(width * 0.25), Math.round(pxScaled)));
+    const phys = scaleCalibration(barPx / Math.max(1e-3, 0.5 * (sx + sy)), calibration);
+    scaleBarPx = barPx;
+    scaleBarLabel = `${phys.value.toFixed(phys.value >= 10 ? 1 : 2)} ${phys.unit}`;
+  }
 
   const annotated: Uint8ClampedArray[] = new Array(framesRgba.length);
   for (let t = 0; t < framesRgba.length; t++) {
@@ -212,12 +234,44 @@ export async function exportAnnotatedFramesToVideoBlob(
     const drawX = Math.floor((outW - width) / 2);
     ctx.drawImage(srcCanvas, drawX, 0);
 
+    // Tracked reticle overlay
+    if (boxes && boxes[t]) {
+      const [bx, by, bw, bh] = boxes[t];
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(drawX + bx, by, bw, bh);
+      ctx.restore();
+    }
+
+    // Physical scale bar overlay in bottom-right of video pane
+    if (scaleBarPx > 0) {
+      const barRight = drawX + width - 10;
+      const barLeft = barRight - scaleBarPx;
+      const barTop = height - 12;
+      ctx.save();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.7)';
+      ctx.fillRect(barLeft - 4, barTop - 16, scaleBarPx + 8, 22);
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(barLeft, barTop);
+      ctx.lineTo(barRight, barTop);
+      ctx.moveTo(barLeft, barTop - 4);
+      ctx.lineTo(barLeft, barTop + 3);
+      ctx.moveTo(barRight, barTop - 4);
+      ctx.lineTo(barRight, barTop + 3);
+      ctx.stroke();
+      ctx.font = 'bold 10px ui-monospace, monospace';
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.fillText(scaleBarLabel, (barLeft + barRight) * 0.5, barTop - 4);
+      ctx.restore();
+    }
+
     // Draw sensor pins on frame if any
     if (probes.length > 0) {
-      const refW = origSize ? origSize[0] : (metrics?.processed_width ?? width);
-      const refH = origSize ? origSize[1] : (metrics?.processed_height ?? height);
-      const sx = width / Math.max(1, refW);
-      const sy = height / Math.max(1, refH);
       for (const p of probes) {
         const px = drawX + p.x * sx;
         const py = p.y * sy;
@@ -252,12 +306,20 @@ export async function exportAnnotatedFramesToVideoBlob(
     const timeSec = (t / effFps).toFixed(2);
     let summary = `t=${timeSec}s`;
     if (analysis?.peak_freq_hz != null) {
-      summary += `  Peak ${analysis.peak_freq_hz.toFixed(2)} Hz`;
+      summary += `  ${analysis.peak_freq_hz.toFixed(2)}Hz`;
     }
     if (analysis?.peak_bpm != null) {
       summary += ` (${Math.round(analysis.peak_bpm)} BPM)`;
     }
-    if (metrics?.quality_score != null) {
+    if (analysis?.hrv_rmssd_ms != null) {
+      summary += `  HRV:${analysis.hrv_rmssd_ms.toFixed(0)}ms`;
+    }
+    if (analysis?.breathing_rpm != null) {
+      summary += `  BR:${analysis.breathing_rpm.toFixed(1)}/m`;
+    }
+    if (analysis?.snr_db != null) {
+      summary += `  SNR:${analysis.snr_db.toFixed(1)}dB`;
+    } else if (metrics?.quality_score != null) {
       summary += `  Q:${metrics.quality_score}`;
     }
     ctx.fillText(summary, 10, barY + 15);

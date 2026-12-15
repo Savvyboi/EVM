@@ -33,7 +33,7 @@ interface GoalChip {
   f_low: number;
   f_high: number;
   alpha: number;
-  filter_type: 'butterworth' | 'ideal';
+  filter_type: 'butterworth' | 'ideal' | 'acceleration';
   chrom_attenuation: number;
   pyramid_levels: number;
   lambda_c: number;
@@ -70,12 +70,12 @@ const GOAL_CHIPS: GoalChip[] = [
     stabilize: true,
   },
   {
-    id: 'arm_tremor',
-    label: 'Arm / Tremor',
+    id: 'hand_tremor',
+    label: 'Hand Tremor',
     mode: 'motion',
     motion_algorithm: 'riesz',
-    f_low: 1.5,
-    f_high: 4.5,
+    f_low: 3.0,
+    f_high: 12.0,
     alpha: 22,
     filter_type: 'butterworth',
     chrom_attenuation: 0.1,
@@ -85,13 +85,13 @@ const GOAL_CHIPS: GoalChip[] = [
     tracking_mode: 'object_track',
   },
   {
-    id: 'vibration',
-    label: 'Vibration',
+    id: 'motor_fan',
+    label: 'Motor / Fan',
     mode: 'motion',
     motion_algorithm: 'riesz',
     f_low: 5.0,
-    f_high: 11.5,
-    alpha: 15,
+    f_high: 14.0,
+    alpha: 18,
     filter_type: 'butterworth',
     chrom_attenuation: 0.1,
     pyramid_levels: 4,
@@ -106,7 +106,7 @@ const GOAL_CHIPS: GoalChip[] = [
     f_low: 1.5,
     f_high: 5.0,
     alpha: 20,
-    filter_type: 'butterworth',
+    filter_type: 'acceleration',
     chrom_attenuation: 0.1,
     pyramid_levels: 4,
     lambda_c: 16,
@@ -132,6 +132,7 @@ function clampPresetFrequencies(
 }
 
 function getStrengthBadge(alpha: number): string {
+  if (alpha < 0) return 'Attenuate';
   if (alpha < 18) return 'Subtle';
   if (alpha <= 45) return 'Medium';
   return 'Strong';
@@ -327,26 +328,50 @@ export function ControlPanel({
         </div>
       </div>
 
-      {/* Essential Control 1: Strength (Alpha) */}
+      {/* Essential Control 1: Strength (Alpha) + Motion Attenuation */}
       <div className="flex flex-col gap-1.5">
-        <div className="flex items-center justify-between text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <label
             htmlFor={`${baseId}-alpha`}
             className="font-medium text-[var(--text-secondary)]"
           >
             Strength (&alpha;)
           </label>
-          <span className="font-mono font-semibold text-[var(--text-primary)]">
-            {params.alpha} &middot;{' '}
-            <span className="font-sans font-medium text-[var(--accent-color)]">
-              {getStrengthBadge(params.alpha)}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...params,
+                  alpha: params.alpha < 0 ? 20 : -1,
+                })
+              }
+              aria-pressed={params.alpha < 0}
+              className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                params.alpha < 0
+                  ? 'border-amber-500 bg-amber-500/20 text-amber-400'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)] hover:border-[var(--accent-color)]'
+              }`}
+              title="Set alpha to -1 to cancel/attenuate motion in the selected frequency band"
+            >
+              Suppress (-1&times;)
+            </button>
+            <span className="font-mono font-semibold text-[var(--text-primary)]">
+              {params.alpha} &middot;{' '}
+              <span
+                className={`font-sans font-medium ${
+                  params.alpha < 0 ? 'text-amber-400' : 'text-[var(--accent-color)]'
+                }`}
+              >
+                {getStrengthBadge(params.alpha)}
+              </span>
             </span>
-          </span>
+          </div>
         </div>
         <input
           id={`${baseId}-alpha`}
           type="range"
-          min={0}
+          min={-1}
           max={150}
           step={1}
           value={params.alpha}
@@ -648,33 +673,45 @@ export function ControlPanel({
             )}
           </div>
 
-          {/* Axial / Directional Riesz Phase Lock */}
+          {/* Directional Riesz Motion Filter + Sharpness */}
           {params.mode === 'motion' && params.motion_algorithm === 'riesz' && (
             <div className="flex flex-col gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
                   <Compass className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
-                  Directional Axis Lock
+                  Directional Filter
                 </span>
                 <span className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
-                  {axisDeg === null ? 'All Directions' : `${Math.round(axisDeg)}°`}
+                  {(params.directional_mode ?? 'omni').toUpperCase()}
+                  {(params.directional_mode === 'custom' || axisDeg !== null)
+                    ? ` (${Math.round(axisDeg ?? 45)}°)`
+                    : ''}
                 </span>
               </div>
-              <div className="grid grid-cols-4 gap-1">
-                {[
-                  { label: 'All', val: null },
-                  { label: 'Vert (90°)', val: 90 },
-                  { label: 'Horiz (0°)', val: 0 },
-                  { label: 'Diag (45°)', val: 45 },
-                ].map((opt) => {
-                  const active = axisDeg === opt.val;
+              <div className="grid grid-cols-5 gap-1">
+                {(
+                  [
+                    { label: 'Omni', mode: 'omni', deg: null },
+                    { label: 'Horiz', mode: 'horizontal', deg: 0 },
+                    { label: 'Vert', mode: 'vertical', deg: 90 },
+                    { label: 'Radial', mode: 'radial', deg: null },
+                    { label: 'Custom', mode: 'custom', deg: axisDeg ?? 45 },
+                  ] as const
+                ).map((opt) => {
+                  const active = (params.directional_mode ?? 'omni') === opt.mode;
                   return (
                     <button
-                      key={opt.label}
+                      key={opt.mode}
                       type="button"
-                      onClick={() => onChange({ ...params, motion_axis_deg: opt.val })}
+                      onClick={() =>
+                        onChange({
+                          ...params,
+                          directional_mode: opt.mode,
+                          motion_axis_deg: opt.deg,
+                        })
+                      }
                       aria-pressed={active}
-                      className={`cursor-pointer rounded-md border px-1.5 py-1 text-[11px] font-semibold transition ${
+                      className={`cursor-pointer rounded-md border px-1 py-1 text-[11px] font-semibold transition ${
                         active
                           ? 'border-[var(--accent-color)] bg-[var(--accent-soft)] text-[var(--accent-color)]'
                           : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]'
@@ -685,17 +722,50 @@ export function ControlPanel({
                   );
                 })}
               </div>
-              {axisDeg !== null && (
-                <input
-                  aria-label="Motion lock angle in degrees"
-                  type="range"
-                  min={0}
-                  max={180}
-                  step={5}
-                  value={axisDeg}
-                  onChange={(e) => onChange({ ...params, motion_axis_deg: Number(e.target.value) })}
-                  className="w-full"
-                />
+              {(params.directional_mode ?? 'omni') !== 'omni' && (
+                <div className="flex flex-col gap-1.5 pt-1">
+                  {(params.directional_mode === 'custom' || axisDeg !== null) && (
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <span className="w-16 shrink-0 text-[var(--text-secondary)]">Angle</span>
+                      <input
+                        aria-label="Motion lock angle in degrees"
+                        type="range"
+                        min={0}
+                        max={180}
+                        step={5}
+                        value={axisDeg ?? 45}
+                        onChange={(e) =>
+                          onChange({
+                            ...params,
+                            directional_mode: 'custom',
+                            motion_axis_deg: Number(e.target.value),
+                          })
+                        }
+                        className="w-full"
+                      />
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="w-16 shrink-0 text-[var(--text-secondary)]">
+                      Sharp ({(params.directional_sharpness ?? 2).toFixed(1)})
+                    </span>
+                    <input
+                      aria-label="Directional sharpness exponent"
+                      type="range"
+                      min={1}
+                      max={6}
+                      step={0.5}
+                      value={params.directional_sharpness ?? 2}
+                      onChange={(e) =>
+                        onChange({
+                          ...params,
+                          directional_sharpness: Number(e.target.value),
+                        })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -809,6 +879,22 @@ export function ControlPanel({
                 </label>
 
                 <label
+                  htmlFor={`${baseId}-skinvideo`}
+                  className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
+                >
+                  <input
+                    id={`${baseId}-skinvideo`}
+                    type="checkbox"
+                    className="visually-hidden h-4 w-4"
+                    checked={params.apply_skin_mask_video ?? false}
+                    onChange={(e) =>
+                      onChange({ ...params, apply_skin_mask_video: e.target.checked })
+                    }
+                  />
+                  <span>Auto-Skin Video Mask (Suppress Non-Skin Video)</span>
+                </label>
+
+                <label
                   htmlFor={`${baseId}-exposure`}
                   className="checkbox-label flex items-center gap-2.5 text-xs text-[var(--text-primary)]"
                 >
@@ -864,14 +950,45 @@ export function ControlPanel({
                 onChange={(e) =>
                   onChange({
                     ...params,
-                    filter_type: e.target.value as 'butterworth' | 'ideal',
+                    filter_type: e.target.value as 'butterworth' | 'ideal' | 'acceleration',
                   })
                 }
                 className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-elevated)] px-2.5 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent-color)] focus:outline-none"
               >
                 <option value="butterworth">Butterworth IIR</option>
                 <option value="ideal">Ideal FFT</option>
+                <option value="acceleration">Acceleration (DoG)</option>
               </select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                Spectrum Estimator
+              </span>
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--bg-surface-elevated)] p-1">
+                <button
+                  type="button"
+                  onClick={() => onChange({ ...params, spectrum_method: 'fft' })}
+                  className={`cursor-pointer rounded-md py-1.5 text-xs font-semibold ${
+                    (params.spectrum_method ?? 'fft') === 'fft'
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  FFT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange({ ...params, spectrum_method: 'welch' })}
+                  className={`cursor-pointer rounded-md py-1.5 text-xs font-semibold ${
+                    params.spectrum_method === 'welch'
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Welch PSD
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-col gap-1.5">

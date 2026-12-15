@@ -10,9 +10,18 @@ export interface ProbePoint {
   y: number;
 }
 
+export type ScaleUnit = 'mm' | 'um' | 'cm' | 'in' | 'mils';
+
 export interface ScaleCalibration {
   px_distance: number;
   real_mm: number;
+  unit?: ScaleUnit;
+}
+
+export interface BrushMask {
+  width: number;
+  height: number;
+  data: number[];
 }
 
 export interface QualityWarning {
@@ -21,10 +30,24 @@ export interface QualityWarning {
   message: string;
 }
 
+export interface AnomalyAlert {
+  level: 'info' | 'warning';
+  code: string;
+  message: string;
+}
+
 export interface SpectrogramData {
   times: number[];
   freqs: number[];
   power: number[][];
+}
+
+export interface SpatialMaps {
+  grid_w: number;
+  grid_h: number;
+  dom_freq_hz: number[];
+  amp_norm: number[];
+  phase_offset_rad: number[];
 }
 
 export interface ProbeSignal {
@@ -40,6 +63,8 @@ export interface ProbeSignal {
   phase_deg: number | null;
   delay_ms: number | null;
   coherence: number | null;
+  xcorr_lag_ms?: number | null;
+  xcorr_peak?: number | null;
 }
 
 export interface SignalSpectrum {
@@ -50,6 +75,19 @@ export interface SignalSpectrum {
   peak_freq_hz: number | null;
   peak_bpm: number | null;
   snr: number | null;
+  snr_db?: number | null;
+  spectrum_method_used?: 'fft' | 'welch';
+  welch_freqs?: number[];
+  welch_magnitudes?: number[];
+  harmonics_hz?: number[];
+  audio_waveform?: number[];
+  orbit_dx?: number[];
+  orbit_dy?: number[];
+  spatial_maps?: SpatialMaps | null;
+  breathing_rpm?: number | null;
+  hrv_rmssd_ms?: number | null;
+  anomaly_alerts?: AnomalyAlert[];
+  vfr_resampled?: boolean;
   spectrogram?: SpectrogramData | null;
   probe_signals?: ProbeSignal[] | null;
   rppg_method_used?: 'pos' | 'chrom' | 'yiq' | null;
@@ -67,6 +105,8 @@ export interface UploadResponse {
   thumbnail_data_url: string;
   original_url: string;
   default_roi?: [number, number, number, number] | null;
+  frame_timestamps?: number[];
+  vfr_jitter_pct?: number;
   // Populated in on-device browser engine mode
   browser_frames?: Uint8ClampedArray[];
   browser_width?: number;
@@ -82,15 +122,21 @@ export interface EVMParams {
   pyramid_levels: number;
   lambda_c: number;
   chrom_attenuation: number;
-  filter_type: 'butterworth' | 'ideal';
+  filter_type: 'butterworth' | 'ideal' | 'acceleration';
   motion_algorithm: 'riesz' | 'acceleration' | 'linear';
+  directional_mode?: 'omni' | 'horizontal' | 'vertical' | 'radial' | 'custom';
+  directional_sharpness?: number;
   motion_axis_deg?: number | null;
   deblock_denoise?: boolean;
   reject_outlier_frames?: boolean;
   rolling_shutter_correction?: boolean;
   rppg_method?: 'pos' | 'chrom' | 'yiq';
   skin_mask_only?: boolean;
+  apply_skin_mask_video?: boolean;
+  spectrum_method?: 'fft' | 'welch';
   capture_fps_override?: number | null;
+  frame_timestamps?: number[] | null;
+  brush_mask?: BrushMask | null;
   probe_points?: ProbePoint[];
   calibration?: ScaleCalibration | null;
   stabilize: boolean;
@@ -312,6 +358,8 @@ export async function loadVideoInBrowser(
     duration_seconds: decoded.durationSeconds,
     thumbnail_data_url: decoded.thumbnailDataUrl,
     original_url: '',
+    frame_timestamps: decoded.frameTimestamps,
+    vfr_jitter_pct: decoded.vfrJitterPct,
     browser_frames: decoded.framesRgba,
     browser_width: decoded.width,
     browser_height: decoded.height,
@@ -497,7 +545,10 @@ export function runEvmInBrowserWorker(
       width: video.browser_width,
       height: video.browser_height,
       fps: video.fps,
-      params,
+      params:
+        video.frame_timestamps && !params.frame_timestamps
+          ? { ...params, frame_timestamps: video.frame_timestamps }
+          : params,
       origSize: [video.width, video.height],
     };
     worker.postMessage(req, framesBuffers);

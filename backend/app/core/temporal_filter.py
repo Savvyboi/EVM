@@ -155,15 +155,94 @@ def acceleration_temporal_filter(
     return filtered.astype(np.float32)
 
 
+def compute_welch_psd(
+    values: np.ndarray,
+    fps: float,
+    segment_len: int | None = None,
+    overlap: float = 0.5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute Welch's averaged periodogram PSD estimate for noisy handheld signals."""
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    n = len(arr)
+    if n < 8 or fps <= 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+
+    nperseg = segment_len if segment_len is not None else min(n, max(16, int(round(n * 0.5))))
+    nperseg = max(8, min(n, int(nperseg)))
+    noverlap = min(nperseg - 1, max(0, int(round(nperseg * float(overlap)))))
+    nfft = max(256, 1 << int(np.ceil(np.log2(nperseg * 4))))
+
+    freqs, pxx = signal.welch(
+        arr,
+        fs=float(fps),
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        nfft=nfft,
+        detrend="linear",
+        scaling="spectrum",
+    )
+    mag = np.sqrt(np.maximum(0.0, pxx))
+    return freqs.astype(np.float64), mag.astype(np.float64)
+
+
+def resample_vfr_1d(
+    values: np.ndarray,
+    timestamps: np.ndarray | list[float],
+    target_fps: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, float, bool]:
+    """Resample VFR-jittered 1D signal onto a uniform time grid when timestamp jitter exceeds 3%."""
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    ts = np.asarray(timestamps, dtype=np.float64).ravel()
+    n = len(arr)
+    if n < 6 or len(ts) != n:
+        fallback_fps = float(target_fps or 30.0)
+        return arr, np.arange(n, dtype=np.float64) / max(1e-3, fallback_fps), fallback_fps, False
+
+    t0 = float(ts[0])
+    rel_t = ts - t0
+    span = float(rel_t[-1])
+    if span <= 1e-4:
+        fallback_fps = float(target_fps or 30.0)
+        return arr, np.arange(n, dtype=np.float64) / max(1e-3, fallback_fps), fallback_fps, False
+
+    dts = np.diff(rel_t)
+    valid_dt = dts[dts > 1e-5]
+    mean_dt = float(np.mean(valid_dt)) if len(valid_dt) > 0 else span / max(1, n - 1)
+    jitter = float(np.std(valid_dt) / max(1e-6, mean_dt)) if len(valid_dt) > 1 else 0.0
+    eff_fps = float(target_fps) if target_fps else float((n - 1) / span)
+
+    if jitter <= 0.03:
+        return arr, np.linspace(0.0, span, n, dtype=np.float64), eff_fps, False
+
+    # Enforce monotonic strictly increasing timestamps before interpolation
+    order = np.argsort(rel_t)
+    rel_sorted = rel_t[order]
+    arr_sorted = arr[order]
+    uniq_mask = np.concatenate(([True], np.diff(rel_sorted) > 1e-6))
+    rel_clean = rel_sorted[uniq_mask]
+    arr_clean = arr_sorted[uniq_mask]
+    if len(rel_clean) < 4:
+        return arr, np.linspace(0.0, span, n, dtype=np.float64), eff_fps, False
+
+    t_uniform = np.linspace(float(rel_clean[0]), float(rel_clean[-1]), n, dtype=np.float64)
+    resampled = np.interp(t_uniform, rel_clean, arr_clean)
+    return resampled.astype(np.float64), t_uniform, eff_fps, True
+
+
 def apply_temporal_filter(
     data: np.ndarray,
     fps: float,
     f_low: float,
     f_high: float,
-    filter_type: Literal["butterworth", "ideal"] = "butterworth",
+    filter_type: Literal["butterworth", "ideal", "acceleration"] = "butterworth",
     axis: int = 0,
 ) -> np.ndarray:
-    """Dispatch to either Butterworth IIR or Ideal FFT temporal bandpass filter."""
+    """Dispatch to Butterworth IIR, Ideal FFT, or 2nd-order Gaussian Acceleration temporal filter."""
+    if filter_type == "acceleration":
+        return acceleration_temporal_filter(
+            data, fps=fps, f_low=f_low, f_high=f_high, axis=axis
+        )
     if filter_type == "ideal":
         return ideal_bandpass_filter(data, fps=fps, f_low=f_low, f_high=f_high, axis=axis)
     return butterworth_bandpass_filter(data, fps=fps, f_low=f_low, f_high=f_high, axis=axis)

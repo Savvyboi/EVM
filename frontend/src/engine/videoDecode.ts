@@ -21,6 +21,8 @@ export interface DecodedVideoFrames {
   frameCount: number;
   durationSeconds: number;
   thumbnailDataUrl: string;
+  frameTimestamps: number[];
+  vfrJitterPct: number;
   clippedNotice?: string;
 }
 
@@ -175,6 +177,7 @@ export async function decodeVideoFile(
     if (!ctx) throw new Error('Canvas 2D context unavailable');
 
     const framesRgba: Uint8ClampedArray[] = [];
+    const frameTimestamps: number[] = [];
     let thumbnailDataUrl = '';
 
     for (let i = 0; i < frameCount; i++) {
@@ -191,6 +194,7 @@ export async function decodeVideoFile(
         }
       }
 
+      const actualMediaTime = Number.isFinite(video.currentTime) ? video.currentTime : t;
       ctx.drawImage(video, 0, 0, procW, procH);
       let data = ctx.getImageData(0, 0, procW, procH).data;
       if (i === 0 && isBlankFrame(data)) {
@@ -200,6 +204,7 @@ export async function decodeVideoFile(
       }
 
       framesRgba.push(new Uint8ClampedArray(data));
+      frameTimestamps.push(Number((actualMediaTime - trimStart).toFixed(4)));
       if (i === 0) {
         thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.9);
       }
@@ -208,6 +213,19 @@ export async function decodeVideoFile(
 
     if (framesRgba.length === 0) {
       throw new Error('Could not decode any frames from this video.');
+    }
+
+    let vfrJitterPct = 0;
+    if (frameTimestamps.length > 3) {
+      const dts: number[] = [];
+      for (let i = 1; i < frameTimestamps.length; i++) {
+        dts.push(Math.max(1e-4, frameTimestamps[i] - frameTimestamps[i - 1]));
+      }
+      const meanDt = dts.reduce((a, b) => a + b, 0) / dts.length;
+      const stdDt = Math.sqrt(
+        dts.reduce((acc, d) => acc + (d - meanDt) * (d - meanDt), 0) / dts.length,
+      );
+      vfrJitterPct = Number(((stdDt / Math.max(1e-5, meanDt)) * 100).toFixed(2));
     }
 
     const actualCount = framesRgba.length;
@@ -227,6 +245,8 @@ export async function decodeVideoFile(
       frameCount: actualCount,
       durationSeconds: Number(actualDuration.toFixed(3)),
       thumbnailDataUrl,
+      frameTimestamps,
+      vfrJitterPct,
       clippedNotice,
     };
   } finally {

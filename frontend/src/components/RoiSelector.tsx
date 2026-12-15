@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Crosshair, Eraser, MapPin, Ruler } from 'lucide-react';
+import { Brush, Crosshair, Eraser, MapPin, Ruler, Sparkles } from 'lucide-react';
 import {
   getServerFrameUrl,
+  type BrushMask,
   type EngineMode,
   type ProbePoint,
   type ScaleCalibration,
+  type ScaleUnit,
   type UploadResponse,
 } from '../api/client';
 
 export type RoiBox = [number, number, number, number];
-type ToolMode = 'roi' | 'probes' | 'ruler';
+type ToolMode = 'roi' | 'probes' | 'ruler' | 'mask';
+
+const MASK_GRID_W = 64;
+const MASK_GRID_H = 48;
 
 const PROBE_COLORS = ['#3b82f6', '#f59e0b', '#10b981', '#ec4899', '#8b5cf6', '#06b6d4'];
 
@@ -21,10 +26,13 @@ interface RoiSelectorProps {
   probePoints: ProbePoint[];
   calibration: ScaleCalibration | null;
   motionAxisDeg: number | null;
+  directionalMode?: string;
+  brushMask?: BrushMask | null;
   onChange: (roi: RoiBox | null) => void;
   onReferenceFrameChange: (frameIdx: number) => void;
   onProbePointsChange: (points: ProbePoint[]) => void;
   onCalibrationChange: (cal: ScaleCalibration | null) => void;
+  onBrushMaskChange?: (mask: BrushMask | null) => void;
 }
 
 interface Point {
@@ -40,10 +48,13 @@ export function RoiSelector({
   probePoints,
   calibration,
   motionAxisDeg,
+  directionalMode = 'omni',
+  brushMask = null,
   onChange,
   onReferenceFrameChange,
   onProbePointsChange,
   onCalibrationChange,
+  onBrushMaskChange,
 }: RoiSelectorProps) {
   const refInputId = useId();
   const rulerMmId = useId();
@@ -59,6 +70,10 @@ export function RoiSelector({
   const [rulerPoints, setRulerPoints] = useState<[Point, Point] | null>(null);
   const [draftRulerEnd, setDraftRulerEnd] = useState<Point | null>(null);
   const [realMm, setRealMm] = useState<number>(calibration?.real_mm ?? 24);
+  const [scaleUnit, setScaleUnit] = useState<ScaleUnit>(calibration?.unit ?? 'mm');
+  const [brushAction, setBrushAction] = useState<'paint' | 'erase'>('paint');
+  const [brushRadius, setBrushRadius] = useState<number>(4);
+  const [isBrushing, setIsBrushing] = useState(false);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -253,7 +268,7 @@ export function RoiSelector({
       const pxDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
       const midX = 0.5 * (x1 + x2);
       const midY = 0.5 * (y1 + y2) - 12;
-      const rLabel = `${pxDist.toFixed(1)}px = ${realMm}mm`;
+      const rLabel = `${pxDist.toFixed(1)}px = ${realMm}${scaleUnit}`;
       ctx.font = '600 10px ui-monospace, monospace';
       const m = ctx.measureText(rLabel);
       ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
@@ -263,6 +278,25 @@ export function RoiSelector({
       ctx.fillStyle = '#fbbf24';
       ctx.textBaseline = 'middle';
       ctx.fillText(rLabel, midX - m.width / 2, Math.max(13, midY));
+      ctx.restore();
+    }
+
+    // Draw Freehand / Auto-Skin Brush Mask Overlay
+    if (brushMask && brushMask.data.length === brushMask.width * brushMask.height) {
+      const mw = brushMask.width;
+      const mh = brushMask.height;
+      const cw = w / mw;
+      const ch = h / mh;
+      ctx.save();
+      for (let gy = 0; gy < mh; gy++) {
+        for (let gx = 0; gx < mw; gx++) {
+          const val = (brushMask.data[gy * mw + gx] ?? 0) / 255;
+          if (val > 0.05) {
+            ctx.fillStyle = `rgba(16, 185, 129, ${(0.45 * val).toFixed(2)})`;
+            ctx.fillRect(gx * cw, gy * ch, Math.ceil(cw), Math.ceil(ch));
+          }
+        }
+      }
       ctx.restore();
     }
 
@@ -292,11 +326,12 @@ export function RoiSelector({
       ctx.restore();
     });
 
-    // Draw Locked Motion Axis Indicator Badge
-    if (motionAxisDeg !== null) {
+    // Draw Locked Motion Axis / Directional Filter Indicator Badge
+    if (motionAxisDeg !== null || (directionalMode && directionalMode !== 'omni')) {
       const cx = w - 28;
       const cy = 28;
-      const rad = (motionAxisDeg * Math.PI) / 180;
+      const degDisplay = motionAxisDeg ?? (directionalMode === 'horizontal' ? 0 : directionalMode === 'vertical' ? 90 : 0);
+      const rad = (degDisplay * Math.PI) / 180;
       const dx = Math.cos(rad) * 11;
       const dy = Math.sin(rad) * 11;
       ctx.save();
@@ -306,14 +341,24 @@ export function RoiSelector({
       ctx.fill();
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(cx - dx, cy - dy);
-      ctx.lineTo(cx + dx, cy + dy);
-      ctx.stroke();
+      if (directionalMode === 'radial' && motionAxisDeg === null) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(cx - dx, cy - dy);
+        ctx.lineTo(cx + dx, cy + dy);
+        ctx.stroke();
+      }
       ctx.fillStyle = '#e0f2fe';
       ctx.font = 'bold 9px ui-monospace, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(`${Math.round(motionAxisDeg)}°`, cx, cy + 27);
+      ctx.fillText(
+        motionAxisDeg !== null ? `${Math.round(motionAxisDeg)}°` : directionalMode.slice(0, 4).toUpperCase(),
+        cx,
+        cy + 27,
+      );
       ctx.restore();
     }
 
@@ -321,9 +366,12 @@ export function RoiSelector({
   }, [
     activeRoi,
     activeRuler,
+    brushMask,
     probePoints,
     motionAxisDeg,
+    directionalMode,
     realMm,
+    scaleUnit,
     canvasSize,
     imageReady,
     video.height,
@@ -361,9 +409,72 @@ export function RoiSelector({
     [video.height, video.width],
   );
 
+  const paintMaskAt = useCallback(
+    (pt: Point) => {
+      if (!onBrushMaskChange) return;
+      const prev =
+        brushMask && brushMask.width === MASK_GRID_W && brushMask.height === MASK_GRID_H
+          ? [...brushMask.data]
+          : new Array<number>(MASK_GRID_W * MASK_GRID_H).fill(0);
+      const cx = (pt.x / Math.max(1, video.width)) * MASK_GRID_W;
+      const cy = (pt.y / Math.max(1, video.height)) * MASK_GRID_H;
+      const r = Math.max(1, brushRadius);
+      for (let gy = Math.max(0, Math.floor(cy - r)); gy <= Math.min(MASK_GRID_H - 1, Math.ceil(cy + r)); gy++) {
+        for (let gx = Math.max(0, Math.floor(cx - r)); gx <= Math.min(MASK_GRID_W - 1, Math.ceil(cx + r)); gx++) {
+          const dist = Math.hypot(gx + 0.5 - cx, gy + 0.5 - cy);
+          if (dist <= r) {
+            const wInt = Math.round(Math.max(0, 1 - (dist / r) * 0.45) * 255);
+            const idx = gy * MASK_GRID_W + gx;
+            prev[idx] = brushAction === 'paint' ? Math.max(prev[idx], wInt) : Math.max(0, prev[idx] - wInt);
+          }
+        }
+      }
+      const hasAny = prev.some((v) => v > 12);
+      onBrushMaskChange(hasAny ? { width: MASK_GRID_W, height: MASK_GRID_H, data: prev } : null);
+    },
+    [brushAction, brushMask, brushRadius, onBrushMaskChange, video.height, video.width],
+  );
+
+  const handleAutoSkinMask = useCallback(() => {
+    if (!onBrushMaskChange) return;
+    const source: CanvasImageSource | null = hasBrowserFrames
+      ? browserFrameCanvasRef.current
+      : imageRef.current;
+    if (!source) return;
+    const tmp = document.createElement('canvas');
+    tmp.width = MASK_GRID_W;
+    tmp.height = MASK_GRID_H;
+    const tctx = tmp.getContext('2d');
+    if (!tctx) return;
+    tctx.drawImage(source, 0, 0, MASK_GRID_W, MASK_GRID_H);
+    const imgData = tctx.getImageData(0, 0, MASK_GRID_W, MASK_GRID_H).data;
+    const data = new Array<number>(MASK_GRID_W * MASK_GRID_H).fill(0);
+    for (let i = 0; i < MASK_GRID_W * MASK_GRID_H; i++) {
+      const r = imgData[i * 4];
+      const g = imgData[i * 4 + 1];
+      const b = imgData[i * 4 + 2];
+      const y = 0.299 * r + 0.587 * g + 0.114 * b;
+      const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+      const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+      if (y > 30 && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173) {
+        data[i] = 255;
+      }
+    }
+    onBrushMaskChange(
+      data.some((v) => v > 12) ? { width: MASK_GRID_W, height: MASK_GRID_H, data } : null,
+    );
+  }, [hasBrowserFrames, onBrushMaskChange]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
     const pt = clientToVideoCoords(e.clientX, e.clientY);
+
+    if (toolMode === 'mask') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setIsBrushing(true);
+      paintMaskAt(pt);
+      return;
+    }
 
     if (toolMode === 'probes') {
       const hitRadius = Math.max(10, Math.round(Math.min(video.width, video.height) * 0.045));
@@ -397,6 +508,10 @@ export function RoiSelector({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isBrushing && toolMode === 'mask') {
+      paintMaskAt(clientToVideoCoords(e.clientX, e.clientY));
+      return;
+    }
     if (!dragStart) return;
     const pt = clientToVideoCoords(e.clientX, e.clientY);
     if (toolMode === 'roi') {
@@ -407,6 +522,13 @@ export function RoiSelector({
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isBrushing) {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      setIsBrushing(false);
+      return;
+    }
     if (!dragStart) return;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -428,7 +550,8 @@ export function RoiSelector({
       setRulerPoints([startPt, pt]);
       onCalibrationChange({
         px_distance: Number(dist.toFixed(2)),
-        real_mm: Math.max(0.1, realMm),
+        real_mm: Math.max(0.05, realMm),
+        unit: scaleUnit,
       });
     }
   };
@@ -482,10 +605,33 @@ export function RoiSelector({
               <Ruler className="h-3.5 w-3.5" aria-hidden="true" />
               Ruler
             </button>
+            <button
+              type="button"
+              onClick={() => setToolMode('mask')}
+              aria-pressed={toolMode === 'mask'}
+              className={`inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                toolMode === 'mask'
+                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Brush className="h-3.5 w-3.5" aria-hidden="true" />
+              Mask
+            </button>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5">
+          {toolMode === 'mask' && brushMask && onBrushMaskChange && (
+            <button
+              type="button"
+              onClick={() => onBrushMaskChange(null)}
+              className="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent-color)]"
+            >
+              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+              Clear Mask
+            </button>
+          )}
           {toolMode === 'probes' && probePoints.length > 0 && (
             <button
               type="button"
@@ -541,32 +687,98 @@ export function RoiSelector({
 
       {toolMode === 'ruler' && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 px-3 py-2 text-xs">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <label htmlFor={rulerMmId} className="font-medium text-[var(--text-secondary)]">
-              Reference length (mm):
+              Reference (mm eq):
             </label>
             <input
               id={rulerMmId}
               type="number"
-              min={0.5}
+              min={0.05}
               max={10000}
               step={0.5}
               value={realMm}
               onChange={(e) => {
-                const nextMm = Math.max(0.1, Number(e.target.value) || 1);
+                const nextMm = Math.max(0.05, Number(e.target.value) || 1);
                 setRealMm(nextMm);
                 if (calibration) {
-                  onCalibrationChange({ ...calibration, real_mm: nextMm });
+                  onCalibrationChange({ ...calibration, real_mm: nextMm, unit: scaleUnit });
                 }
               }}
               className="w-20 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"
             />
+            <select
+              aria-label="Physical scale unit"
+              value={scaleUnit}
+              onChange={(e) => {
+                const u = e.target.value as ScaleUnit;
+                setScaleUnit(u);
+                if (calibration) {
+                  onCalibrationChange({ ...calibration, unit: u });
+                }
+              }}
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)]"
+            >
+              <option value="mm">mm</option>
+              <option value="um">µm</option>
+              <option value="cm">cm</option>
+              <option value="in">in</option>
+              <option value="mils">mils</option>
+            </select>
           </div>
           <span className="font-mono text-[11px] text-[var(--text-muted)]">
             {calibration
               ? `${(calibration.px_distance / calibration.real_mm).toFixed(2)} px/mm (${((calibration.real_mm * 1000) / calibration.px_distance).toFixed(0)} µm/px)`
               : 'Drag a line across a known object'}
           </span>
+        </div>
+      )}
+
+      {toolMode === 'mask' && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBrushAction('paint')}
+              className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                brushAction === 'paint'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+              }`}
+            >
+              Paint
+            </button>
+            <button
+              type="button"
+              onClick={() => setBrushAction('erase')}
+              className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                brushAction === 'erase'
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+              }`}
+            >
+              Erase
+            </button>
+            <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+              <span>Size</span>
+              <input
+                type="range"
+                min={2}
+                max={10}
+                value={brushRadius}
+                onChange={(e) => setBrushRadius(Number(e.target.value))}
+                className="w-20"
+              />
+            </label>
+          </div>
+          <button
+            type="button"
+            onClick={handleAutoSkinMask}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-500 hover:bg-emerald-500/25"
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            Auto-Skin
+          </button>
         </div>
       )}
 

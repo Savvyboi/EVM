@@ -4,13 +4,27 @@ import { buildSignalCsv, buildSignalJson } from '../dataExport';
 import {
   autoDetectDominantBand,
   buildLaplacianPyramid,
+  buildStabilizationCacheKey,
   butterworthBandpassVolume,
   collapseLaplacianPyramid,
+  computeSTFT,
+  computeWelchPSD,
+  directionalRieszWeight,
+  extractPOS,
   idealBandpassVolume,
+  resampleVFR,
   rgbaToYiqFloat3,
   runBrowserEvmPipeline,
+  scaleCalibration,
   yiqFloat3ToRgba,
 } from '../evm';
+import { encodeWavBlob, prepareAudioSamples } from '../visualAudio';
+import {
+  clearSessions,
+  deleteSession,
+  listSessions,
+  saveSession,
+} from '../../storage/sessionDb';
 import {
   computeMotionMseRgba,
   computeObjectTransforms,
@@ -540,5 +554,180 @@ describe('Browser EVM Engine', () => {
     expect(posRes.metrics.signal_analysis?.rppg_method_used).toBe('pos');
     expect(posRes.metrics.signal_analysis?.skin_pixel_pct).toBeGreaterThan(50);
     expect(posRes.metrics.signal_analysis?.peak_freq_hz).toBeCloseTo(1.5, 1);
+  });
+
+  it('computes Welch PSD, POS rPPG, 75%-overlap STFT, directional weights, VFR resampling, and multi-unit calibration', () => {
+    // 1. Welch PSD peak recovery
+    const fs = 30;
+    const n = 180;
+    const sig = Array.from(
+      { length: n },
+      (_, t) => Math.sin(2 * Math.PI * 2.2 * (t / fs)) + 0.1 * Math.cos(2 * Math.PI * 7.5 * (t / fs)),
+    );
+    const psd = computeWelchPSD(sig, fs);
+    expect(psd.freqs.length).toBeGreaterThan(10);
+    let pkIdx = 0;
+    for (let i = 1; i < psd.magnitudes.length; i++) {
+      if (psd.magnitudes[i] > psd.magnitudes[pkIdx]) pkIdx = i;
+    }
+    expect(psd.freqs[pkIdx]).toBeCloseTo(2.2, 0);
+
+    // 2. extractPOS under illumination drift
+    const mR = new Float64Array(n);
+    const mG = new Float64Array(n);
+    const mB = new Float64Array(n);
+    for (let t = 0; t < n; t++) {
+      const ts = t / fs;
+      const glare = 8 * Math.sin(2 * Math.PI * 0.4 * ts);
+      mR[t] = 190 + glare;
+      mG[t] = 140 + glare + 2.5 * Math.sin(2 * Math.PI * 1.4 * ts);
+      mB[t] = 120 + glare;
+    }
+    const posSig = Array.from(extractPOS(mR, mG, mB, fs));
+    expect(bandAmplitudeAtFreq(posSig, fs, 1.4)).toBeGreaterThan(
+      bandAmplitudeAtFreq(posSig, fs, 0.4) * 2.5,
+    );
+
+    // 3. 75% overlap STFT
+    const stft = computeSTFT(sig, fs, 6.0, 10.0, 32);
+    expect(stft).not.toBeNull();
+    expect(stft!.times.length).toBeGreaterThan(5);
+    expect(stft!.power.length).toBe(stft!.freqs.length);
+
+    // 4. directionalRieszWeight orthogonality & sharpness p
+    const wAligned = directionalRieszWeight(1, 0, 0, 2);
+    const wOrtho = directionalRieszWeight(0, 1, 0, 2);
+    const wDiagP2 = directionalRieszWeight(1, 1, 0, 2);
+    const wDiagP4 = directionalRieszWeight(1, 1, 0, 4);
+    expect(wAligned).toBeCloseTo(1, 4);
+    expect(wOrtho).toBeCloseTo(0, 4);
+    expect(wDiagP2).toBeGreaterThan(wDiagP4);
+
+    // 5. resampleVFR: irregular vs uniform
+    const irrTimes: number[] = [];
+    const irrVals: number[] = [];
+    let accT = 0;
+    for (let i = 0; i < 60; i++) {
+      irrTimes.push(accT);
+      irrVals.push(Math.sin(2 * Math.PI * 1.5 * accT));
+      accT += i % 2 === 0 ? 0.025 : 0.055;
+    }
+    const resampled = resampleVFR(irrVals, irrTimes);
+    expect(resampled.resampled).toBe(true);
+    expect(bandAmplitudeAtFreq(resampled.values, resampled.fps, 1.5)).toBeGreaterThan(5);
+
+    const uniTimes = Array.from({ length: 60 }, (_, i) => i / 30);
+    const uniVals = uniTimes.map((t) => Math.sin(2 * Math.PI * 1.5 * t));
+    expect(resampleVFR(uniVals, uniTimes, 30).resampled).toBe(false);
+
+    // 6. Multi-unit scaleCalibration
+    expect(scaleCalibration(10, null)).toEqual({ value: 10, unit: 'px' });
+    expect(scaleCalibration(50, { px_distance: 100, real_mm: 25.4, unit: 'mm' }).value).toBeCloseTo(12.7, 3);
+    expect(scaleCalibration(50, { px_distance: 100, real_mm: 25.4, unit: 'um' }).value).toBeCloseTo(12700, 1);
+    expect(scaleCalibration(50, { px_distance: 100, real_mm: 25.4, unit: 'cm' }).value).toBeCloseTo(1.27, 3);
+    expect(scaleCalibration(100, { px_distance: 100, real_mm: 25.4, unit: 'in' }).value).toBeCloseTo(1.0, 3);
+    expect(scaleCalibration(100, { px_distance: 100, real_mm: 25.4, unit: 'mils' }).value).toBeCloseTo(1000, 1);
+  });
+
+  it('supports negative alpha attenuation, Visual Mic WAV, extended metrics, cache key stability, and sessionDb', async () => {
+    const syn = generateSyntheticRgbaFrames({
+      durationSec: 4.0,
+      fps: 24,
+      width: 160,
+      height: 120,
+      signalType: 'motion',
+      shakeAmp: 0,
+      seed: 11,
+    });
+    const sampleEdge = (frames: Uint8ClampedArray[]) =>
+      frames.map((f) => {
+        let sum = 0;
+        let count = 0;
+        for (let y = 56; y < 64; y++) {
+          for (let x = 96; x < 102; x++) {
+            const o = (y * 160 + x) * 4;
+            sum += f[o] + f[o + 1] + f[o + 2];
+            count += 3;
+          }
+        }
+        return sum / count;
+      });
+    const inAmp = bandAmplitudeAtFreq(sampleEdge(syn.framesRgba), syn.fps, 2.0);
+
+    // Negative alpha=-1 attenuates the 2.0 Hz motion compared to magnified or raw
+    const attRes = runBrowserEvmPipeline(
+      syn.framesRgba,
+      syn.width,
+      syn.height,
+      syn.fps,
+      makeBaseParams({
+        mode: 'motion',
+        motion_algorithm: 'riesz',
+        alpha: -1,
+        f_low: 1.5,
+        f_high: 2.5,
+        stabilize: false,
+        directional_mode: 'radial',
+        brush_mask: { width: 8, height: 6, data: new Array(48).fill(255) },
+      }),
+    );
+    const attAmp = bandAmplitudeAtFreq(sampleEdge(attRes.magnifiedFramesRgba), syn.fps, 2.0);
+    expect(attAmp).toBeLessThan(inAmp * 0.85);
+
+    const sa = attRes.metrics.signal_analysis!;
+    expect(sa.welch_freqs?.length).toBeGreaterThan(4);
+    expect(sa.welch_magnitudes?.length).toBe(sa.welch_freqs?.length);
+    expect(sa.orbit_dx?.length).toBe(syn.frameCount);
+    expect(sa.orbit_dy?.length).toBe(syn.frameCount);
+    expect(sa.spatial_maps?.grid_w).toBe(24);
+    expect(sa.spatial_maps?.dom_freq_hz.length).toBe(24 * 18);
+    expect(sa.audio_waveform?.length).toBe(syn.frameCount);
+    expect(sa.snr_db).not.toBeNull();
+    expect(Array.isArray(sa.harmonics_hz)).toBe(true);
+
+    // Visual Mic WAV encoding check
+    const pcm = prepareAudioSamples(sa.audio_waveform!, syn.fps, 10, 44100);
+    const wav = encodeWavBlob(pcm, 44100);
+    expect(wav.type).toBe('audio/wav');
+    const wavBytes = new Uint8Array(await wav.arrayBuffer());
+    expect(String.fromCharCode(...wavBytes.slice(0, 4))).toBe('RIFF');
+    expect(String.fromCharCode(...wavBytes.slice(8, 12))).toBe('WAVE');
+    expect(wavBytes.byteLength).toBe(44 + pcm.length * 2);
+
+    // Cache key stability across view/alpha/directional/spectrum tweaks
+    const baseP = makeBaseParams();
+    const k1 = buildStabilizationCacheKey('vid1', baseP, [10, 10, 80, 60]);
+    const k2 = buildStabilizationCacheKey(
+      'vid1',
+      {
+        ...baseP,
+        alpha: -1,
+        directional_mode: 'vertical',
+        spectrum_method: 'welch',
+        calibration: { px_distance: 50, real_mm: 10, unit: 'um' },
+      },
+      [10, 10, 80, 60],
+    );
+    expect(k1).toBe(k2);
+
+    // SessionHistory DB CRUD fallback test
+    await clearSessions();
+    await saveSession({
+      id: 'sess-1',
+      createdAt: 1000,
+      preset: 'pulse',
+      dominantHz: 1.2,
+      bpm: 72,
+      hrvRmssdMs: 42.5,
+      snrDb: 9.4,
+      anomalyFlag: false,
+      tags: ['resting'],
+      note: 'Morning test',
+    });
+    const list1 = await listSessions();
+    expect(list1).toHaveLength(1);
+    expect(list1[0].hrvRmssdMs).toBe(42.5);
+    await deleteSession('sess-1');
+    expect(await listSessions()).toHaveLength(0);
   });
 });

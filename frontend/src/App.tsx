@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Cpu, Eye, Server, X } from 'lucide-react';
+import { AlertCircle, Cpu, Eye, HelpCircle, History, Server, X } from 'lucide-react';
 import {
   autoDetectBandInBrowser,
   clearBrowserWorkerCache,
@@ -19,10 +19,14 @@ import {
 } from './api/client';
 import { ComparisonPlayer } from './components/ComparisonPlayer';
 import { ControlPanel } from './components/ControlPanel';
-import { LiveCameraMode } from './components/LiveCameraMode';
+import { HelpModal } from './components/HelpModal';
+import { LiveCameraMode, type CapturedLiveClip } from './components/LiveCameraMode';
 import { RoiSelector, type RoiBox } from './components/RoiSelector';
+import { SessionHistory } from './components/SessionHistory';
 import { VideoUploader, type PendingTrimClip } from './components/VideoUploader';
 import { buildSignalCsv, buildSignalJson, triggerTextDownload } from './engine/dataExport';
+import { scaleCalibration } from './engine/evm';
+import { saveSession, type MeasurementSession } from './storage/sessionDb';
 
 const DEFAULT_PARAMS: EVMParams = {
   mode: 'motion',
@@ -35,11 +39,16 @@ const DEFAULT_PARAMS: EVMParams = {
   filter_type: 'butterworth',
   motion_algorithm: 'riesz',
   motion_axis_deg: null,
+  directional_mode: 'omni',
+  directional_sharpness: 2,
   deblock_denoise: true,
   reject_outlier_frames: true,
   rolling_shutter_correction: false,
   rppg_method: 'pos',
   skin_mask_only: true,
+  apply_skin_mask_video: false,
+  spectrum_method: 'fft',
+  brush_mask: null,
   capture_fps_override: null,
   probe_points: [],
   calibration: null,
@@ -70,6 +79,9 @@ export default function App() {
   const [serverAvailable, setServerAvailable] = useState(false);
 
   const [showLiveCamera, setShowLiveCamera] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
   const [pendingTrim, setPendingTrim] = useState<PendingTrimClip | null>(null);
   const [video, setVideo] = useState<UploadResponse | null>(null);
   const [params, setParams] = useState<EVMParams>(DEFAULT_PARAMS);
@@ -93,6 +105,33 @@ export default function App() {
     return () => {
       active = false;
     };
+  }, []);
+
+  // PWA Share Target: consume shared mobile video if ?shared-video=1
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('caches' in window)) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('shared-video') !== '1') return;
+
+    url.searchParams.delete('shared-video');
+    window.history.replaceState({}, '', url.toString());
+
+    void (async () => {
+      try {
+        const cache = await caches.open('evm-share-target');
+        const res = await cache.match('./shared-video');
+        if (!res) return;
+        const blob = await res.blob();
+        const rawName = res.headers.get('X-File-Name');
+        const fname = rawName ? decodeURIComponent(rawName) : 'shared-video.mp4';
+        await cache.delete('./shared-video');
+        const file = new File([blob], fname, { type: blob.type || 'video/mp4' });
+        await handleUploadFile(file);
+      } catch {
+        // Ignore shared cache errors
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -350,7 +389,7 @@ export default function App() {
 
   const handleExportCsv = () => {
     if (!video || !job?.metrics?.signal_analysis) return;
-    const csv = buildSignalCsv(job.metrics.signal_analysis, job.metrics);
+    const csv = buildSignalCsv(job.metrics.signal_analysis, job.metrics, params.calibration ?? null);
     triggerTextDownload(csv, `${video.video_id}_evm_signals.csv`, 'text/csv;charset=utf-8');
   };
 
@@ -358,6 +397,123 @@ export default function App() {
     if (!video || !job?.metrics) return;
     const json = buildSignalJson(video.filename, params, job.metrics);
     triggerTextDownload(json, `${video.video_id}_evm_report.json`, 'application/json;charset=utf-8');
+  };
+
+  const handleSaveSession = async () => {
+    if (!video || !job?.metrics?.signal_analysis) return;
+    const sa = job.metrics.signal_analysis;
+    const preset: MeasurementSession['preset'] =
+      params.mode === 'color'
+        ? 'pulse'
+        : params.f_high <= 0.8
+          ? 'breathing'
+          : params.f_low >= 2.5 && params.f_high <= 12.5 && params.tracking_mode === 'object_track'
+            ? 'tremor'
+            : 'vibration';
+
+    let p2p: MeasurementSession['peakToPeak'];
+    if (sa.probe_signals && sa.probe_signals.length > 0) {
+      const cal = scaleCalibration(sa.probe_signals[0].peak_amp_px * 2, params.calibration ?? null);
+      p2p = { value: Number(cal.value.toFixed(3)), unit: cal.unit };
+    } else if (sa.orbit_dx && sa.orbit_dx.length > 0 && sa.orbit_dy) {
+      let maxD = 0;
+      for (let i = 0; i < sa.orbit_dx.length; i++) {
+        maxD = Math.max(maxD, Math.hypot(sa.orbit_dx[i], sa.orbit_dy[i]));
+      }
+      const cal = scaleCalibration(maxD * 2, params.calibration ?? null);
+      p2p = { value: Number(cal.value.toFixed(3)), unit: cal.unit };
+    }
+
+    const session: MeasurementSession = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+      preset,
+      dominantHz: sa.peak_freq_hz ?? 0,
+      bpm: sa.peak_bpm ?? undefined,
+      breathingRpm: sa.breathing_rpm ?? undefined,
+      hrvRmssdMs: sa.hrv_rmssd_ms ?? undefined,
+      peakToPeak: p2p,
+      snrDb: sa.snr_db ?? (sa.snr ? Number((10 * Math.log10(Math.max(1, sa.snr))).toFixed(1)) : 0),
+      anomalyFlag: (sa.anomaly_alerts?.length ?? 0) > 0,
+      tags: [preset, params.mode],
+      note: '',
+      thumbnailDataUrl: video.thumbnail_data_url,
+    };
+    await saveSession(session);
+    setHistoryRefresh((c) => c + 1);
+  };
+
+  const handleCapturedLiveClip = (clip: CapturedLiveClip) => {
+    const tc = document.createElement('canvas');
+    tc.width = clip.width;
+    tc.height = clip.height;
+    const tctx = tc.getContext('2d');
+    let thumbUrl = '';
+    if (tctx && clip.frames[0]) {
+      const img = new ImageData(new Uint8ClampedArray(clip.frames[0]), clip.width, clip.height);
+      tctx.putImageData(img, 0, 0);
+      thumbUrl = tc.toDataURL('image/jpeg', 0.8);
+    }
+
+    const vid: UploadResponse = {
+      video_id: `live_${Date.now()}`,
+      filename: clip.defaultRoi ? 'selfie_pulse_5s.raw' : 'live_capture_5s.raw',
+      width: clip.width,
+      height: clip.height,
+      fps: clip.fps,
+      frame_count: clip.frames.length,
+      duration_seconds: Number((clip.frames.length / Math.max(1, clip.fps)).toFixed(2)),
+      original_url: '',
+      thumbnail_data_url: thumbUrl,
+      browser_frames: clip.frames,
+      browser_width: clip.width,
+      browser_height: clip.height,
+      default_roi: clip.defaultRoi,
+    };
+
+    clearBrowserWorkerCache();
+    setShowLiveCamera(false);
+    setPendingTrim(null);
+    setVideo(vid);
+    setJob(null);
+    setActiveJobId(null);
+
+    if (clip.preset === 'pulse') {
+      const band = clampBandToFps(0.8, 2.0, clip.fps);
+      setParams({
+        ...DEFAULT_PARAMS,
+        mode: 'color',
+        alpha: 45,
+        ...band,
+        filter_type: 'ideal',
+        chrom_attenuation: 1.0,
+        stabilize: true,
+        tracking_mode: clip.defaultRoi ? 'object_track' : 'global',
+        roi: clip.defaultRoi ?? null,
+      });
+    } else if (clip.preset === 'breathing') {
+      const band = clampBandToFps(0.2, 0.5, clip.fps);
+      setParams({
+        ...DEFAULT_PARAMS,
+        mode: 'motion',
+        alpha: 25,
+        ...band,
+        filter_type: 'butterworth',
+        chrom_attenuation: 0.1,
+        roi: clip.defaultRoi ?? null,
+      });
+    } else {
+      const band = clampBandToFps(2.5, 8.0, clip.fps);
+      setParams({
+        ...DEFAULT_PARAMS,
+        mode: 'motion',
+        alpha: 20,
+        ...band,
+        filter_type: 'butterworth',
+        chrom_attenuation: 0.1,
+        roi: clip.defaultRoi ?? null,
+      });
+    }
   };
 
   const handleRunProcessing = async () => {
@@ -436,33 +592,61 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleToggleEngine}
-            disabled={!serverAvailable || isProcessing || isLoadingVideo}
-            title={
-              serverAvailable
-                ? 'Click to switch between Local Python API and On-Device Browser Engine'
-                : 'Running 100% locally in your browser via Web Workers'
-            }
-            className={`inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] ${
-              serverAvailable ? 'cursor-pointer hover:border-[var(--accent-color)]' : 'cursor-default'
-            }`}
-          >
-            {engineMode === 'server' ? (
-              <>
-                <Server className="h-3.5 w-3.5 text-[var(--success-text)]" aria-hidden="true" />
-                <span>Local Python API</span>
-              </>
-            ) : (
-              <>
-                <Cpu className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
-                <span>On-Device Engine</span>
-              </>
-            )}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowHistory((v) => !v)}
+              aria-pressed={showHistory}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium ${
+                showHistory
+                  ? 'border-[var(--accent-color)] bg-[var(--accent-soft)] text-[var(--accent-color)]'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)] hover:border-[var(--accent-color)]'
+              }`}
+            >
+              <History className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>History</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowHelp(true)}
+              aria-label="Open quick start help"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--accent-color)]"
+            >
+              <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Help</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleEngine}
+              disabled={!serverAvailable || isProcessing || isLoadingVideo}
+              title={
+                serverAvailable
+                  ? 'Click to switch between Local Python API and On-Device Browser Engine'
+                  : 'Running 100% locally in your browser via Web Workers'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] ${
+                serverAvailable ? 'cursor-pointer hover:border-[var(--accent-color)]' : 'cursor-default'
+              }`}
+            >
+              {engineMode === 'server' ? (
+                <>
+                  <Server className="h-3.5 w-3.5 text-[var(--success-text)]" aria-hidden="true" />
+                  <span>Local Python API</span>
+                </>
+              ) : (
+                <>
+                  <Cpu className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+                  <span>On-Device Engine</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </header>
+
+      {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
 
       {/* Main Content */}
       <main className="mx-auto flex max-w-7xl flex-col gap-4 px-3 py-4 sm:gap-6 sm:px-6 sm:py-6">
@@ -486,8 +670,18 @@ export default function App() {
           </div>
         )}
 
+        {showHistory && (
+          <SessionHistory
+            refreshTrigger={historyRefresh}
+            onClose={() => setShowHistory(false)}
+          />
+        )}
+
         {showLiveCamera ? (
-          <LiveCameraMode onClose={() => setShowLiveCamera(false)} />
+          <LiveCameraMode
+            onClose={() => setShowLiveCamera(false)}
+            onCapturedClip={handleCapturedLiveClip}
+          />
         ) : (
           <VideoUploader
             video={video}
@@ -520,6 +714,8 @@ export default function App() {
                     ? (params.motion_axis_deg ?? null)
                     : null
                 }
+                directionalMode={params.directional_mode ?? 'omni'}
+                brushMask={params.brush_mask ?? null}
                 onChange={handleRoiChange}
                 onReferenceFrameChange={(frameIdx) =>
                   setParams((prev) => ({ ...prev, reference_frame: frameIdx }))
@@ -529,6 +725,9 @@ export default function App() {
                 }
                 onCalibrationChange={(calibration) =>
                   setParams((prev) => ({ ...prev, calibration }))
+                }
+                onBrushMaskChange={(brush_mask) =>
+                  setParams((prev) => ({ ...prev, brush_mask }))
                 }
               />
             </div>
@@ -559,9 +758,11 @@ export default function App() {
               frameFps={job.frame_fps}
               fLow={params.f_low}
               fHigh={params.f_high}
+              calibration={params.calibration ?? null}
               metrics={job.metrics}
               onExportCsv={handleExportCsv}
               onExportJson={handleExportJson}
+              onSaveSession={() => void handleSaveSession()}
             />
           </div>
         )}

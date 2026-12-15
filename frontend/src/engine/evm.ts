@@ -9,11 +9,14 @@
  */
 
 import type {
+  AnomalyAlert,
   EVMParams,
   JobMetrics,
   ProbeSignal,
   QualityWarning,
+  ScaleCalibration,
   SignalSpectrum,
+  SpatialMaps,
   SpectrogramData,
 } from '../api/client';
 import {
@@ -839,8 +842,11 @@ function applyTemporalFilterInPlace(
   fps: number,
   fLow: number,
   fHigh: number,
-  filterType: 'butterworth' | 'ideal',
+  filterType: 'butterworth' | 'ideal' | 'acceleration',
 ): Float32Array[] {
+  if (filterType === 'acceleration') {
+    return accelerationTemporalFilterInPlace(frames, fps, fLow, fHigh);
+  }
   if (filterType === 'ideal') {
     return idealBandpassVolumeInPlace(frames, fps, fLow, fHigh);
   }
@@ -981,13 +987,25 @@ function smoothWeighted3x3(
   return out;
 }
 
+export function directionalRieszWeight(
+  r1: number,
+  r2: number,
+  targetAngleRad: number,
+  sharpness = 2.0,
+): number {
+  const norm = Math.hypot(r1, r2);
+  if (norm <= 1e-7) return 0;
+  const cosDiff = Math.abs((r1 / norm) * Math.cos(targetAngleRad) + (r2 / norm) * Math.sin(targetAngleRad));
+  return Math.pow(cosDiff, Math.max(1.0, Math.min(8.0, sharpness)));
+}
+
 function computeRieszMotionDeltaYiq(
   framesYiq: Float32Array[],
   width: number,
   height: number,
   fps: number,
   params: EVMParams,
-): Float32Array[] {
+): { deltaYiq: Float32Array[]; audioWaveform: number[] | null } {
   const nFrames = framesYiq.length;
   const levels = clampPyramidLevels(height, width, params.pyramid_levels);
 
@@ -1012,21 +1030,35 @@ function computeRieszMotionDeltaYiq(
     }
   }
 
-  const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, params.alpha)));
+  const absAlpha = Math.abs(params.alpha);
+  const signAlpha = params.alpha < 0 ? -1 : 1;
+  const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, absAlpha)));
   const lambdaMax = Math.hypot(width, height) / 3.0;
+
+  let dirMode = params.directional_mode ?? 'omni';
+  if (dirMode === 'omni' && params.motion_axis_deg !== undefined && params.motion_axis_deg !== null) {
+    dirMode = 'custom';
+  }
+  const sharpness = Math.max(1, Math.min(8, params.directional_sharpness ?? 2.0));
+  const customAxRad = ((params.motion_axis_deg ?? 0) * Math.PI) / 180;
+
+  const audioAccum = new Float64Array(nFrames);
+  let audioWeight = 0;
 
   for (let l = 0; l < effLevels - 1; l++) {
     const { width: lw, height: lh } = levelShapes[l];
     const nPix = lw * lh;
     const stepFromCoarsest = effLevels - 2 - l;
     const lambdaL = lambdaMax / Math.pow(2, stepFromCoarsest);
-    const alphaEff = Math.min(
-      params.alpha,
-      Math.max(0, lambdaL / (8.0 * Math.max(1e-6, deltaParam)) - 1.0),
-    );
+    const alphaEff =
+      signAlpha *
+      Math.min(
+        absAlpha,
+        Math.max(0, lambdaL / (8.0 * Math.max(1e-6, deltaParam)) - 1.0),
+      );
 
     const lvlFrames = yPyrVolumes[l];
-    if (alphaEff <= 1e-6) {
+    if (Math.abs(alphaEff) <= 1e-6) {
       for (let t = 0; t < nFrames; t++) lvlFrames[t].fill(0);
       continue;
     }
@@ -1093,6 +1125,25 @@ function computeRieszMotionDeltaYiq(
     applyTemporalFilterInPlace(psi1Vol, fps, params.f_low, params.f_high, params.filter_type);
     applyTemporalFilterInPlace(psi2Vol, fps, params.f_low, params.f_high, params.filter_type);
 
+    if (l === 0 || l === 1) {
+      let a0Sum = 0;
+      for (let p = 0; p < nPix; p++) a0Sum += ampArr[0][p];
+      const wLvl = a0Sum / Math.max(1, nPix) + 1e-6;
+      for (let t = 0; t < nFrames; t++) {
+        const p1 = psi1Vol[t];
+        const p2 = psi2Vol[t];
+        const a = ampArr[t];
+        let num = 0;
+        let den = 1e-6;
+        for (let p = 0; p < nPix; p++) {
+          num += (p1[p] + 0.7 * p2[p]) * a[p];
+          den += a[p];
+        }
+        audioAccum[t] += (num / den) * wLvl;
+      }
+      audioWeight += wLvl;
+    }
+
     let ampSum = 0;
     let ampCnt = 0;
     for (let t = 0; t < nFrames; t++) {
@@ -1105,12 +1156,10 @@ function computeRieszMotionDeltaYiq(
     const avgAmp = ampCnt > 0 ? ampSum / ampCnt : 0.05;
     const noiseFloorSq = Math.pow(Math.min(0.015, Math.max(0.003, avgAmp * 0.15)), 2);
     const useNoiseGate = params.deblock_denoise !== false;
-    const hasAxis = params.motion_axis_deg !== undefined && params.motion_axis_deg !== null;
-    const axisRad = hasAxis ? ((params.motion_axis_deg as number) * Math.PI) / 180 : 0;
-    const cosAx = Math.cos(axisRad);
-    const sinAx = Math.sin(axisRad);
-
+    const cxLvl = (lw - 1) * 0.5;
+    const cyLvl = (lh - 1) * 0.5;
     const maxPhaseShift = 2.5;
+
     for (let t = 0; t < nFrames; t++) {
       const d1Smooth = smoothWeighted3x3(psi1Vol[t], ampArr[t], lw, lh);
       const d2Smooth = smoothWeighted3x3(psi2Vol[t], ampArr[t], lw, lh);
@@ -1128,10 +1177,26 @@ function computeRieszMotionDeltaYiq(
           d1 *= gate;
           d2 *= gate;
         }
-        if (hasAxis) {
-          const proj = d1 * cosAx + d2 * sinAx;
-          d1 = proj * cosAx;
-          d2 = proj * sinAx;
+        if (dirMode !== 'omni') {
+          let targetAngle = customAxRad;
+          if (dirMode === 'horizontal') targetAngle = 0;
+          else if (dirMode === 'vertical') targetAngle = Math.PI * 0.5;
+          else if (dirMode === 'radial') {
+            const py = Math.floor(p / lw);
+            const px = p - py * lw;
+            targetAngle = Math.atan2(py - cyLvl, px - cxLvl);
+          }
+          if (dirMode === 'custom' && sharpness <= 2.01) {
+            const c = Math.cos(targetAngle);
+            const s = Math.sin(targetAngle);
+            const proj = d1 * c + d2 * s;
+            d1 = proj * c;
+            d2 = proj * s;
+          } else {
+            const wDir = directionalRieszWeight(r1[p], r2[p], targetAngle, sharpness);
+            d1 *= wDir;
+            d2 *= wDir;
+          }
         }
         let mag = Math.hypot(d1, d2);
         if (mag > maxPhaseShift) {
@@ -1168,7 +1233,12 @@ function computeRieszMotionDeltaYiq(
     }
     deltaYiq[t] = yiqDelta;
   }
-  return deltaYiq;
+
+  const audioWaveform =
+    audioWeight > 0
+      ? Array.from(audioAccum, (v) => Number((v / audioWeight).toFixed(6)))
+      : null;
+  return { deltaYiq, audioWaveform };
 }
 
 // ---------- Pipeline Helpers, Signal Analysis & Auto-Detect ----------
@@ -1304,19 +1374,22 @@ function computeLinearMotionDeltaYiq(
     }
   }
 
-  const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, params.alpha)));
+  const absAlpha = Math.abs(params.alpha);
+  const signAlpha = params.alpha < 0 ? -1 : 1;
+  const deltaParam = params.lambda_c / (8.0 * (1.0 + absAlpha));
   const lambdaMax = Math.hypot(width, height) / 3.0;
 
   // Filter pyramid levels IN-PLACE (~45% lower peak RAM)
   for (let l = 0; l < effLevels - 1; l++) {
     const stepFromCoarsest = effLevels - 2 - l;
     const lambdaL = lambdaMax / Math.pow(2, stepFromCoarsest);
-    const alphaEff = Math.min(
-      params.alpha,
+    const alphaMag = Math.min(
+      absAlpha,
       Math.max(0, lambdaL / (8.0 * Math.max(1e-6, deltaParam)) - 1.0),
     );
+    const alphaEff = alphaMag * signAlpha;
 
-    if (alphaEff <= 1e-6) {
+    if (Math.abs(alphaEff) <= 1e-6) {
       for (let t = 0; t < nFrames; t++) pyrVolumes[l][t].fill(0);
     } else {
       applyTemporalFilterInPlace(
@@ -1377,18 +1450,21 @@ function computeAccelerationDeltaYiq(
     }
   }
 
-  const deltaParam = params.lambda_c / (8.0 * (1.0 + Math.max(0, params.alpha)));
+  const absAlpha = Math.abs(params.alpha);
+  const signAlpha = params.alpha < 0 ? -1 : 1;
+  const deltaParam = params.lambda_c / (8.0 * (1.0 + absAlpha));
   const lambdaMax = Math.hypot(width, height) / 3.0;
 
   for (let l = 0; l < effLevels - 1; l++) {
     const stepFromCoarsest = effLevels - 2 - l;
     const lambdaL = lambdaMax / Math.pow(2, stepFromCoarsest);
-    const alphaEff = Math.min(
-      params.alpha,
+    const alphaMag = Math.min(
+      absAlpha,
       Math.max(0, lambdaL / (8.0 * Math.max(1e-6, deltaParam)) - 1.0),
     );
+    const alphaEff = alphaMag * signAlpha;
 
-    if (alphaEff <= 1e-6) {
+    if (Math.abs(alphaEff) <= 1e-6) {
       for (let t = 0; t < nFrames; t++) pyrVolumes[l][t].fill(0);
     } else {
       accelerationTemporalFilterInPlace(pyrVolumes[l], fps, params.f_low, params.f_high);
@@ -1739,6 +1815,89 @@ function computeSkinMaskRgbFloat3(rgbFrame: Float32Array, width: number, height:
   return { mask, pct: nPix > 0 ? (skinCount / nPix) * 100 : 0 };
 }
 
+export function extractPOS(
+  meanR: Float64Array | number[],
+  meanG: Float64Array | number[],
+  meanB: Float64Array | number[],
+  fps: number,
+): Float64Array {
+  const n = meanR.length;
+  const out = new Float64Array(n);
+  if (n < 4) return out;
+
+  const winLen = Math.max(8, Math.min(n, Math.round(1.6 * fps)));
+  const counts = new Float64Array(n);
+  const s1 = new Float64Array(winLen);
+  const s2 = new Float64Array(winLen);
+
+  for (let start = 0; start <= Math.max(0, n - winLen); start++) {
+    const end = Math.min(n, start + winLen);
+    const len = end - start;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    for (let k = 0; k < len; k++) {
+      sumR += meanR[start + k];
+      sumG += meanG[start + k];
+      sumB += meanB[start + k];
+    }
+    const avgR = Math.max(1e-6, sumR / len);
+    const avgG = Math.max(1e-6, sumG / len);
+    const avgB = Math.max(1e-6, sumB / len);
+
+    let m1 = 0;
+    let m2 = 0;
+    for (let k = 0; k < len; k++) {
+      const rn = meanR[start + k] / avgR - 1;
+      const gn = meanG[start + k] / avgG - 1;
+      const bn = meanB[start + k] / avgB - 1;
+      s1[k] = gn - bn;
+      s2[k] = gn + bn - 2 * rn;
+      m1 += s1[k];
+      m2 += s2[k];
+    }
+    m1 /= len;
+    m2 /= len;
+    let v1 = 0;
+    let v2 = 0;
+    for (let k = 0; k < len; k++) {
+      const d1 = s1[k] - m1;
+      const d2 = s2[k] - m2;
+      v1 += d1 * d1;
+      v2 += d2 * d2;
+    }
+    const std1 = Math.sqrt(v1 / len);
+    const std2 = Math.sqrt(v2 / len);
+
+    let meanP = 0;
+    const pArr = new Float64Array(len);
+    for (let k = 0; k < len; k++) {
+      let val: number;
+      if (std1 <= 0.05 * std2 && std2 > 1e-7) {
+        val = -s2[k];
+      } else if (std2 > 1e-8) {
+        val = s1[k] + (std1 / std2) * s2[k];
+      } else {
+        val = s1[k];
+      }
+      pArr[k] = val;
+      meanP += val;
+    }
+    meanP /= len;
+
+    for (let k = 0; k < len; k++) {
+      const w = 0.54 - 0.46 * Math.cos((2 * Math.PI * k) / Math.max(1, len - 1));
+      out[start + k] += (pArr[k] - meanP) * w;
+      counts[start + k] += w;
+    }
+  }
+
+  for (let t = 0; t < n; t++) {
+    out[t] /= Math.max(1, counts[t]);
+  }
+  return out;
+}
+
 function extractRppg1D(
   meanR: Float64Array,
   meanG: Float64Array,
@@ -1747,6 +1906,9 @@ function extractRppg1D(
   method: 'pos' | 'chrom' | 'yiq',
 ): Float64Array {
   const n = meanR.length;
+  if (method === 'pos') {
+    return extractPOS(meanR, meanG, meanB, fps);
+  }
   const out = new Float64Array(n);
   if (n < 4) return out;
 
@@ -1783,13 +1945,8 @@ function extractRppg1D(
       const rn = meanR[start + k] / avgR - 1;
       const gn = meanG[start + k] / avgG - 1;
       const bn = meanB[start + k] / avgB - 1;
-      if (method === 'pos') {
-        s1[k] = gn - bn;
-        s2[k] = gn + bn - 2 * rn;
-      } else {
-        s1[k] = 3 * rn - 2 * gn;
-        s2[k] = 1.5 * rn + gn - 1.5 * bn;
-      }
+      s1[k] = 3 * rn - 2 * gn;
+      s2[k] = 1.5 * rn + gn - 1.5 * bn;
       m1 += s1[k];
       m2 += s2[k];
     }
@@ -1808,20 +1965,9 @@ function extractRppg1D(
 
     let meanP = 0;
     const pArr = new Float64Array(len);
+    const alphaP = std2 > 1e-8 ? std1 / std2 : 0;
     for (let k = 0; k < len; k++) {
-      let val: number;
-      if (method === 'pos') {
-        if (std1 <= 0.05 * std2 && std2 > 1e-7) {
-          val = -s2[k];
-        } else if (std2 > 1e-8) {
-          val = s1[k] + (std1 / std2) * s2[k];
-        } else {
-          val = s1[k];
-        }
-      } else {
-        const alphaP = std2 > 1e-8 ? std1 / std2 : 0;
-        val = s1[k] - alphaP * s2[k];
-      }
+      const val = s1[k] - alphaP * s2[k];
       pArr[k] = val;
       meanP += val;
     }
@@ -1840,24 +1986,211 @@ function extractRppg1D(
   return out;
 }
 
-function computeStftSpectrogram(
+export function scaleCalibration(
+  pxValue: number,
+  calibration: ScaleCalibration | null | undefined,
+): { value: number; unit: string } {
+  if (!calibration || calibration.px_distance <= 1e-3 || calibration.real_mm <= 0) {
+    return { value: pxValue, unit: 'px' };
+  }
+  const mm = (pxValue / calibration.px_distance) * calibration.real_mm;
+  const unit = calibration.unit ?? 'mm';
+  switch (unit) {
+    case 'um':
+      return { value: mm * 1000, unit: 'um' };
+    case 'cm':
+      return { value: mm * 0.1, unit: 'cm' };
+    case 'in':
+      return { value: mm / 25.4, unit: 'in' };
+    case 'mils':
+      return { value: (mm / 25.4) * 1000, unit: 'mils' };
+    case 'mm':
+    default:
+      return { value: mm, unit: 'mm' };
+  }
+}
+
+export function resampleVFR(
+  values: number[],
+  timestamps: number[],
+  targetFps?: number,
+): { values: number[]; times: number[]; fps: number; resampled: boolean } {
+  const n = values.length;
+  if (n < 4 || timestamps.length !== n) {
+    const fpsOut = targetFps && targetFps > 0 ? targetFps : 30;
+    return {
+      values: [...values],
+      times: Array.from({ length: n }, (_, i) => i / fpsOut),
+      fps: fpsOut,
+      resampled: false,
+    };
+  }
+  const dts: number[] = [];
+  for (let i = 1; i < n; i++) {
+    const dt = timestamps[i] - timestamps[i - 1];
+    if (Number.isFinite(dt) && dt > 1e-5) dts.push(dt);
+  }
+  if (dts.length < 2) {
+    const fpsOut = targetFps && targetFps > 0 ? targetFps : 30;
+    return {
+      values: [...values],
+      times: Array.from({ length: n }, (_, i) => i / fpsOut),
+      fps: fpsOut,
+      resampled: false,
+    };
+  }
+  const sorted = [...dts].sort((a, b) => a - b);
+  const medDt = sorted[Math.floor(sorted.length / 2)];
+  const meanDt = dts.reduce((a, b) => a + b, 0) / dts.length;
+  const stdDt = Math.sqrt(dts.reduce((acc, d) => acc + (d - meanDt) * (d - meanDt), 0) / dts.length);
+  const jitterRatio = meanDt > 0 ? stdDt / meanDt : 0;
+  const effFps = targetFps && targetFps > 0 ? targetFps : 1 / Math.max(1e-4, medDt);
+
+  if (jitterRatio <= 0.02) {
+    return {
+      values: [...values],
+      times: timestamps.map((t) => t - timestamps[0]),
+      fps: effFps,
+      resampled: false,
+    };
+  }
+
+  const t0 = timestamps[0];
+  const duration = timestamps[n - 1] - t0;
+  if (duration <= 1e-4) {
+    return {
+      values: [...values],
+      times: Array.from({ length: n }, (_, i) => i / effFps),
+      fps: effFps,
+      resampled: false,
+    };
+  }
+
+  const m = Math.max(4, Math.min(2000, Math.round(duration * effFps) + 1));
+  const outVals: number[] = new Array(m);
+  const outTimes: number[] = new Array(m);
+  let cursor = 0;
+  for (let j = 0; j < m; j++) {
+    const tQuery = t0 + (j / Math.max(1, m - 1)) * duration;
+    outTimes[j] = tQuery - t0;
+    while (cursor < n - 2 && timestamps[cursor + 1] < tQuery) {
+      cursor++;
+    }
+    const ta = timestamps[cursor];
+    const tb = timestamps[cursor + 1];
+    const alphaT = tb > ta ? Math.min(1, Math.max(0, (tQuery - ta) / (tb - ta))) : 0;
+    outVals[j] = values[cursor] * (1 - alphaT) + values[cursor + 1] * alphaT;
+  }
+  return { values: outVals, times: outTimes, fps: effFps, resampled: true };
+}
+
+export function computeWelchPSD(
+  signal: number[],
+  fs: number,
+  segmentLen?: number,
+  overlap = 0.5,
+): { freqs: number[]; magnitudes: number[] } {
+  const n = signal.length;
+  if (n < 6 || fs <= 0) return { freqs: [], magnitudes: [] };
+
+  const segLen = Math.max(
+    8,
+    Math.min(n, segmentLen ?? Math.min(n, Math.max(16, Math.round(Math.min(n * 0.6, Math.max(16, fs * 2.5)))))),
+  );
+  const step = Math.max(1, Math.round(segLen * (1 - Math.min(0.85, Math.max(0, overlap)))));
+
+  let nFft = 128;
+  while (nFft < segLen * 2) nFft <<= 1;
+
+  const hann = new Float64Array(segLen);
+  let winEnergy = 0;
+  for (let i = 0; i < segLen; i++) {
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, segLen - 1)));
+    hann[i] = w;
+    winEnergy += w * w;
+  }
+  const scaleNorm = Math.max(1e-12, fs * winEnergy);
+
+  const re = new Float64Array(nFft);
+  const im = new Float64Array(nFft);
+  const psd = new Float64Array(nFft / 2 + 1);
+  let nSegs = 0;
+
+  for (let start = 0; start <= Math.max(0, n - segLen); start += step) {
+    let mean = 0;
+    for (let i = 0; i < segLen; i++) mean += signal[start + i];
+    mean /= segLen;
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < segLen; i++) {
+      re[i] = (signal[start + i] - mean) * hann[i];
+    }
+    fftRadix2(re, im, false);
+    for (let k = 1; k <= nFft / 2; k++) {
+      const p = (re[k] * re[k] + im[k] * im[k]) / scaleNorm;
+      psd[k] += k < nFft / 2 ? p * 2 : p;
+    }
+    nSegs++;
+  }
+  if (nSegs === 0) {
+    let mean = 0;
+    for (let i = 0; i < n; i++) mean += signal[i];
+    mean /= n;
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < n; i++) {
+      const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, n - 1)));
+      re[i] = (signal[i] - mean) * w;
+    }
+    fftRadix2(re, im, false);
+    for (let k = 1; k <= nFft / 2; k++) {
+      psd[k] = Math.hypot(re[k], im[k]);
+    }
+    nSegs = 1;
+  }
+
+  const freqs: number[] = [];
+  const magnitudes: number[] = [];
+  for (let k = 1; k <= nFft / 2; k++) {
+    const f = (k * fs) / nFft;
+    freqs.push(Number(f.toFixed(3)));
+    magnitudes.push(Number(Math.sqrt(psd[k] / nSegs).toFixed(5)));
+  }
+  return { freqs, magnitudes };
+}
+
+export function computeSTFT(
   waveform: number[],
   fps: number,
   fHigh: number,
   maxFreqShow: number,
+  winLenOverride?: number,
 ): SpectrogramData | null {
   const n = waveform.length;
   if (n < 12 || fps <= 0) return null;
 
-  let winLen = Math.max(12, Math.min(n, Math.round(1.25 * fps)));
+  let winLen = Math.max(12, Math.min(n, winLenOverride ?? Math.round(1.25 * fps)));
   if (winLen % 2 === 1 && winLen > 12) winLen--;
-  const nCols = Math.min(32, Math.max(8, Math.floor(n / 2)));
+  const hop = Math.max(1, Math.floor(winLen * 0.25)); // 75% overlap
   const starts: number[] = [];
   if (n <= winLen) {
     starts.push(0);
   } else {
-    for (let i = 0; i < nCols; i++) {
-      starts.push(Math.round((i * (n - winLen)) / Math.max(1, nCols - 1)));
+    for (let s = 0; s <= n - winLen; s += hop) {
+      starts.push(s);
+    }
+    if (starts[starts.length - 1] < n - winLen) {
+      starts.push(n - winLen);
+    }
+    if (starts.length > 48) {
+      const stride = Math.ceil(starts.length / 48);
+      const down: number[] = [];
+      for (let i = 0; i < starts.length; i += stride) down.push(starts[i]);
+      if (down[down.length - 1] !== starts[starts.length - 1]) {
+        down.push(starts[starts.length - 1]);
+      }
+      starts.length = 0;
+      starts.push(...down);
     }
   }
 
@@ -2012,6 +2345,309 @@ function trackProbeDisplacementLkFloat3(
     uy[t] = dyEst;
   }
   return { ux, uy };
+}
+
+function computeXcorrLag(
+  refSig: Float64Array,
+  targetSig: Float64Array,
+  fps: number,
+  fLow: number,
+): { lagMs: number | null; peak: number | null } {
+  const n = refSig.length;
+  if (n < 8 || fps <= 0) return { lagMs: null, peak: null };
+  let refEnergy = 0;
+  let tgtEnergy = 0;
+  for (let i = 0; i < n; i++) {
+    refEnergy += refSig[i] * refSig[i];
+    tgtEnergy += targetSig[i] * targetSig[i];
+  }
+  const denom = Math.sqrt(refEnergy * tgtEnergy);
+  if (denom < 1e-10) return { lagMs: null, peak: null };
+
+  const maxLagFrames = Math.min(
+    Math.floor(n / 3),
+    Math.max(2, Math.round(Math.min(0.6, 0.5 / Math.max(0.2, fLow)) * fps)),
+  );
+  let bestLag = 0;
+  let bestVal = -Infinity;
+  for (let lag = -maxLagFrames; lag <= maxLagFrames; lag++) {
+    let dot = 0;
+    for (let t = 0; t < n; t++) {
+      const j = t + lag;
+      if (j >= 0 && j < n) {
+        dot += targetSig[j] * refSig[t];
+      }
+    }
+    const corr = dot / denom;
+    if (corr > bestVal) {
+      bestVal = corr;
+      bestLag = lag;
+    }
+  }
+  return {
+    lagMs: Number(((bestLag / fps) * 1000).toFixed(2)),
+    peak: Number(Math.max(-1, Math.min(1, bestVal)).toFixed(3)),
+  };
+}
+
+function estimateHrvRmssd(waveform: number[], fps: number): number | null {
+  const n = waveform.length;
+  if (n < Math.max(24, Math.round(fps * 3.0)) || fps < 12) return null;
+
+  const series = Array.from({ length: n }, (_, t) => Float32Array.from([waveform[t]]));
+  const fHi = Math.min(3.5, Math.max(1.2, 0.44 * fps));
+  applyTemporalFilterInPlace(series, fps, 0.7, fHi, 'butterworth');
+  const sig = series.map((s) => s[0]);
+
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += sig[i];
+  mean /= n;
+  let std = 0;
+  for (let i = 0; i < n; i++) std += (sig[i] - mean) * (sig[i] - mean);
+  std = Math.sqrt(std / n);
+  if (std < 1e-8) return null;
+
+  const minDist = Math.max(3, Math.round(0.32 * fps));
+  const threshold = mean + 0.35 * std;
+  const peaks: number[] = [];
+
+  for (let i = 1; i < n - 1; i++) {
+    if (sig[i] > threshold && sig[i] >= sig[i - 1] && sig[i] >= sig[i + 1]) {
+      const prev = peaks.length > 0 ? peaks[peaks.length - 1] : -minDist - 1;
+      if (i - prev < minDist) {
+        if (sig[i] > sig[prev]) peaks[peaks.length - 1] = i;
+      } else {
+        // Parabolic interpolation around peak
+        const denom = 2 * (sig[i - 1] - 2 * sig[i] + sig[i + 1]);
+        const delta = Math.abs(denom) > 1e-9 ? (sig[i - 1] - sig[i + 1]) / denom : 0;
+        peaks.push(i + Math.max(-0.5, Math.min(0.5, delta)));
+      }
+    }
+  }
+  if (peaks.length < 4) return null;
+
+  const rrsMs: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    const dtMs = ((peaks[i] - peaks[i - 1]) / fps) * 1000;
+    if (dtMs >= 280 && dtMs <= 1600) rrsMs.push(dtMs);
+  }
+  if (rrsMs.length < 3) return null;
+
+  let sqDiff = 0;
+  for (let i = 1; i < rrsMs.length; i++) {
+    const d = rrsMs[i] - rrsMs[i - 1];
+    sqDiff += d * d;
+  }
+  return Number(Math.sqrt(sqDiff / (rrsMs.length - 1)).toFixed(1));
+}
+
+function computeSpatialMapsFloat3(
+  stabRgbF3: Float32Array[],
+  width: number,
+  height: number,
+  fps: number,
+  fLow: number,
+  fHigh: number,
+  refIdx: number,
+  gridW = 24,
+  gridH = 18,
+): SpatialMaps | null {
+  const nFrames = stabRgbF3.length;
+  if (nFrames < 8 || width < gridW || height < gridH || fps <= 0) return null;
+
+  const cellW = width / gridW;
+  const cellH = height / gridH;
+  const nCells = gridW * gridH;
+  const refFrame = stabRgbF3[Math.min(refIdx, nFrames - 1)];
+
+  // Compute dominant spatial gradient orientation per cell for dot-product projection
+  const cellSeries: Float64Array[] = Array.from({ length: nCells }, () => new Float64Array(nFrames));
+  for (let gy = 0; gy < gridH; gy++) {
+    const y0 = Math.floor(gy * cellH);
+    const y1 = Math.min(height, Math.max(y0 + 1, Math.floor((gy + 1) * cellH)));
+    for (let gx = 0; gx < gridW; gx++) {
+      const x0 = Math.floor(gx * cellW);
+      const x1 = Math.min(width, Math.max(x0 + 1, Math.floor((gx + 1) * cellW)));
+      const cellIdx = gy * gridW + gx;
+      const len = (x1 - x0) * (y1 - y0);
+      const sign = new Int8Array(len);
+      let idx = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const xp = Math.min(width - 1, x + 1);
+          const xm = Math.max(0, x - 1);
+          const oP = (y * width + xp) * 3;
+          const oM = (y * width + xm) * 3;
+          const lumDiff =
+            0.299 * (refFrame[oP] - refFrame[oM]) +
+            0.587 * (refFrame[oP + 1] - refFrame[oM + 1]) +
+            0.114 * (refFrame[oP + 2] - refFrame[oM + 2]);
+          sign[idx++] = lumDiff >= 0 ? 1 : -1;
+        }
+      }
+      for (let t = 0; t < nFrames; t++) {
+        const fr = stabRgbF3[t];
+        let sum = 0;
+        let k = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const o = (y * width + x) * 3;
+            const lum = 0.299 * fr[o] + 0.587 * fr[o + 1] + 0.114 * fr[o + 2];
+            sum += lum * sign[k++];
+          }
+        }
+        cellSeries[cellIdx][t] = sum / Math.max(1, len);
+      }
+    }
+  }
+
+  // Bandpass all cells via shared temporal filter
+  const vol = Array.from({ length: nFrames }, (_, t) => {
+    const arr = new Float32Array(nCells);
+    for (let c = 0; c < nCells; c++) arr[c] = cellSeries[c][t];
+    return arr;
+  });
+  applyTemporalFilterInPlace(vol, fps, fLow, Math.min(fHigh, 0.45 * fps), 'butterworth');
+
+  let nFft = 64;
+  while (nFft < nFrames * 2) nFft <<= 1;
+  const hann = new Float64Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    hann[t] = 0.5 * (1 - Math.cos((2 * Math.PI * t) / Math.max(1, nFrames - 1)));
+  }
+
+  const re = new Float64Array(nFft);
+  const im = new Float64Array(nFft);
+  const cellPeakHz = new Array<number>(nCells).fill(0);
+  const cellReAtDom = new Float64Array(nCells);
+  const cellImAtDom = new Float64Array(nCells);
+  const cellPowAtDom = new Float64Array(nCells);
+  const cellTotalPow = new Float64Array(nCells);
+
+  let strongestCell = 0;
+  let strongestPow = -1;
+  let strongestBin = 1;
+
+  const cellReSpec: Float64Array[] = new Array(nCells);
+  const cellImSpec: Float64Array[] = new Array(nCells);
+
+  for (let c = 0; c < nCells; c++) {
+    re.fill(0);
+    im.fill(0);
+    for (let t = 0; t < nFrames; t++) {
+      re[t] = vol[t][c] * hann[t];
+    }
+    fftRadix2(re, im, false);
+    const sRe = new Float64Array(nFft / 2 + 1);
+    const sIm = new Float64Array(nFft / 2 + 1);
+    let bestK = 1;
+    let bestMag = -1;
+    let totalPow = 0;
+    for (let k = 1; k <= nFft / 2; k++) {
+      const f = (k * fps) / nFft;
+      const p = re[k] * re[k] + im[k] * im[k];
+      sRe[k] = re[k];
+      sIm[k] = im[k];
+      if (f >= fLow * 0.85 && f <= fHigh * 1.15) {
+        totalPow += p;
+        if (p > bestMag) {
+          bestMag = p;
+          bestK = k;
+        }
+      }
+    }
+    cellReSpec[c] = sRe;
+    cellImSpec[c] = sIm;
+    cellTotalPow[c] = totalPow;
+    cellPeakHz[c] = bestMag > 1e-10 ? Number(((bestK * fps) / nFft).toFixed(2)) : 0;
+    if (bestMag > strongestPow) {
+      strongestPow = bestMag;
+      strongestCell = c;
+      strongestBin = bestK;
+    }
+  }
+
+  for (let c = 0; c < nCells; c++) {
+    const aRe = cellReSpec[c][strongestBin];
+    const aIm = cellImSpec[c][strongestBin];
+    cellPowAtDom[c] = aRe * aRe + aIm * aIm;
+  }
+
+  let maxCellPow = 1e-12;
+  for (let c = 0; c < nCells; c++) {
+    if (cellPowAtDom[c] > maxCellPow) maxCellPow = cellPowAtDom[c];
+  }
+
+  const refRe = cellReSpec[strongestCell][strongestBin];
+  const refIm = cellImSpec[strongestCell][strongestBin];
+  const phaseRad = new Array<number>(nCells).fill(0);
+  const ampNorm = new Array<number>(nCells).fill(0);
+
+  for (let c = 0; c < nCells; c++) {
+    const aRe = cellReSpec[c][strongestBin];
+    const aIm = cellImSpec[c][strongestBin];
+    cellReAtDom[c] = aRe;
+    cellImAtDom[c] = aIm;
+    cellPowAtDom[c] = aRe * aRe + aIm * aIm;
+
+    const xRe = aRe * refRe + aIm * refIm;
+    const xIm = aIm * refRe - aRe * refIm;
+    phaseRad[c] = Number(Math.atan2(xIm, xRe).toFixed(3));
+    const norm = Math.sqrt(cellPowAtDom[c] / maxCellPow);
+    ampNorm[c] = Number(Math.min(1, Math.max(0, norm)).toFixed(3));
+  }
+
+  return {
+    grid_w: gridW,
+    grid_h: gridH,
+    dom_freq_hz: cellPeakHz,
+    amp_norm: ampNorm,
+    phase_offset_rad: phaseRad,
+  };
+}
+
+function buildBrushMaskWeights(
+  brushMask: EVMParams['brush_mask'],
+  tw: number,
+  th: number,
+  fullW: number,
+  fullH: number,
+  scaledRoi: [number, number, number, number] | null,
+): Float32Array | null {
+  if (!brushMask || brushMask.width <= 0 || brushMask.height <= 0 || brushMask.data.length === 0) {
+    return null;
+  }
+  const mw = brushMask.width;
+  const mh = brushMask.height;
+  const rx = scaledRoi ? scaledRoi[0] : 0;
+  const ry = scaledRoi ? scaledRoi[1] : 0;
+  const out = new Float32Array(tw * th);
+  let active = 0;
+  const normAt = (raw: number) => (raw > 1 ? raw / 255 : raw);
+
+  for (let y = 0; y < th; y++) {
+    const fy = ((ry + y + 0.5) / Math.max(1, fullH)) * (mh - 1);
+    const y0 = Math.max(0, Math.min(mh - 1, Math.floor(fy)));
+    const y1 = Math.max(0, Math.min(mh - 1, y0 + 1));
+    const wy = fy - y0;
+    for (let x = 0; x < tw; x++) {
+      const fx = ((rx + x + 0.5) / Math.max(1, fullW)) * (mw - 1);
+      const x0 = Math.max(0, Math.min(mw - 1, Math.floor(fx)));
+      const x1 = Math.max(0, Math.min(mw - 1, x0 + 1));
+      const wx = fx - x0;
+      const w00 = normAt(brushMask.data[y0 * mw + x0] ?? 0);
+      const w10 = normAt(brushMask.data[y0 * mw + x1] ?? 0);
+      const w01 = normAt(brushMask.data[y1 * mw + x0] ?? 0);
+      const w11 = normAt(brushMask.data[y1 * mw + x1] ?? 0);
+      const val =
+        (w00 * (1 - wx) + w10 * wx) * (1 - wy) +
+        (w01 * (1 - wx) + w11 * wx) * wy;
+      const clamped = Math.min(1, Math.max(0, val));
+      out[y * tw + x] = clamped;
+      if (clamped > 0.05) active++;
+    }
+  }
+  return active > 0 ? out : null;
 }
 
 function computeProbeSignalsFloat3(
@@ -2173,6 +2809,8 @@ function computeProbeSignalsFloat3(
     let phaseDeg: number | null = 0;
     let delayMs: number | null = 0;
     let coherence: number | null = 1;
+    let xcorrLagMs: number | null = 0;
+    let xcorrPeak: number | null = 1;
 
     if (idx > 0 && refFreq > 0.05) {
       const k0 = Math.max(1, refPeakK - 1);
@@ -2204,6 +2842,9 @@ function computeProbeSignalsFloat3(
         delayMs = null;
         coherence = null;
       }
+      const xcorr = computeXcorrLag(rawSignals[0].sig, sig, fps, params.f_low);
+      xcorrLagMs = xcorr.lagMs;
+      xcorrPeak = xcorr.peak;
     }
 
     return {
@@ -2219,8 +2860,39 @@ function computeProbeSignalsFloat3(
       phase_deg: phaseDeg,
       delay_ms: delayMs,
       coherence,
+      xcorr_lag_ms: xcorrLagMs,
+      xcorr_peak: xcorrPeak,
     };
   });
+}
+
+function extractHarmonicsHz(
+  freqs: number[],
+  mags: number[],
+  fLow: number,
+  fHigh: number,
+): number[] {
+  if (freqs.length < 5) return [];
+  const peaks: Array<{ f: number; m: number }> = [];
+  for (let i = 1; i < freqs.length - 1; i++) {
+    const f = freqs[i];
+    if (f < Math.max(0.15, fLow * 0.7)) continue;
+    if (f > fHigh * 3.1) break;
+    if (mags[i] > mags[i - 1] && mags[i] >= mags[i + 1]) {
+      peaks.push({ f, m: mags[i] });
+    }
+  }
+  peaks.sort((a, b) => b.m - a.m);
+  const chosen: number[] = [];
+  const df = freqs.length > 1 ? freqs[1] - freqs[0] : 0.1;
+  const minSep = Math.max(0.2, df * 3);
+  for (const pk of peaks) {
+    if (chosen.every((cf) => Math.abs(cf - pk.f) >= minSep)) {
+      chosen.push(Number(pk.f.toFixed(2)));
+      if (chosen.length >= 3) break;
+    }
+  }
+  return chosen;
 }
 
 function computeSignalSpectrum(
@@ -2235,6 +2907,8 @@ function computeSignalSpectrum(
   refIdx: number,
   origSize: [number, number],
   params: EVMParams,
+  audioWaveform: number[] | null = null,
+  flaggedCount = 0,
 ): SignalSpectrum {
   const nFrames = targetYiqFrames.length;
   const times = Array.from({ length: nFrames }, (_, t) => Number((t / fps).toFixed(3)));
@@ -2247,6 +2921,19 @@ function computeSignalSpectrum(
       peak_freq_hz: null,
       peak_bpm: null,
       snr: null,
+      snr_db: null,
+      spectrum_method_used: params.spectrum_method ?? 'fft',
+      welch_freqs: undefined,
+      welch_magnitudes: undefined,
+      harmonics_hz: undefined,
+      audio_waveform: undefined,
+      orbit_dx: undefined,
+      orbit_dy: undefined,
+      spatial_maps: null,
+      breathing_rpm: null,
+      hrv_rmssd_ms: null,
+      anomaly_alerts: [],
+      vfr_resampled: false,
       spectrogram: null,
       probe_signals: null,
       rppg_method_used: null,
@@ -2331,52 +3018,204 @@ function computeSignalSpectrum(
     rawSeries = Array.from({ length: nFrames }, (_, t) => Float32Array.from([rppg1d[t]]));
   }
 
-  applyTemporalFilterInPlace(rawSeries, fps, params.f_low, params.f_high, params.filter_type);
+  // Raw un-filtered signal for dual-band vitals (breathing + HRV) before primary filter mutates rawSeries
+  const rawUnfiltered = rawSeries.map((s) => s[0]);
+
+  let vfrResampled = false;
+  let effFps = fps;
+  let finalTimes = times;
+  if (params.frame_timestamps && params.frame_timestamps.length === nFrames) {
+    const res = resampleVFR(rawUnfiltered, params.frame_timestamps, fps);
+    if (res.resampled) {
+      vfrResampled = true;
+      effFps = res.fps;
+      finalTimes = res.times.map((t) => Number(t.toFixed(3)));
+      rawSeries = res.values.map((v) => Float32Array.from([v]));
+    }
+  }
+
+  applyTemporalFilterInPlace(rawSeries, effFps, params.f_low, params.f_high, params.filter_type);
   const waveform = rawSeries.map((s) => Number(s[0].toFixed(5)));
+  const nWave = waveform.length;
 
   let nFft = 1;
-  while (nFft < nFrames * 4) nFft <<= 1;
+  while (nFft < nWave * 4) nFft <<= 1;
   nFft = Math.max(256, nFft);
 
   const re = new Float64Array(nFft);
   const im = new Float64Array(nFft);
-  for (let t = 0; t < nFrames; t++) {
-    const win = 0.5 * (1 - Math.cos((2 * Math.PI * t) / (nFrames - 1)));
+  for (let t = 0; t < nWave; t++) {
+    const win = 0.5 * (1 - Math.cos((2 * Math.PI * t) / Math.max(1, nWave - 1)));
     re[t] = waveform[t] * win;
   }
   fftRadix2(re, im, false);
 
-  const maxFreqShow = Math.min(0.5 * fps, Math.max(15.0, params.f_high * 1.4));
+  const maxFreqShow = Math.min(0.5 * effFps, Math.max(15.0, params.f_high * 1.4));
   const freqs: number[] = [];
   const magnitudes: number[] = [];
-  let peakFreq: number | null = null;
-  let peakMag = -1;
+  let peakFreqFft: number | null = null;
+  let peakMagFft = -1;
 
   for (let k = 1; k <= nFft / 2; k++) {
-    const f = (k * fps) / nFft;
+    const f = (k * effFps) / nFft;
     if (f > maxFreqShow) break;
     const mag = Math.hypot(re[k], im[k]);
     freqs.push(Number(f.toFixed(3)));
     magnitudes.push(Number(mag.toFixed(4)));
-    if (f >= params.f_low * 0.9 && f <= params.f_high * 1.1 && mag > peakMag) {
-      peakMag = mag;
-      peakFreq = Number(f.toFixed(2));
+    if (f >= params.f_low * 0.9 && f <= params.f_high * 1.1 && mag > peakMagFft) {
+      peakMagFft = mag;
+      peakFreqFft = Number(f.toFixed(2));
     }
   }
 
+  const welchRaw = computeWelchPSD(waveform, effFps);
+  const welchFreqs: number[] = [];
+  const welchMagnitudes: number[] = [];
+  let peakFreqWelch: number | null = null;
+  let peakMagWelch = -1;
+  for (let i = 0; i < welchRaw.freqs.length; i++) {
+    const f = welchRaw.freqs[i];
+    if (f > maxFreqShow) break;
+    const m = welchRaw.magnitudes[i];
+    welchFreqs.push(f);
+    welchMagnitudes.push(m);
+    if (f >= params.f_low * 0.9 && f <= params.f_high * 1.1 && m > peakMagWelch) {
+      peakMagWelch = m;
+      peakFreqWelch = Number(f.toFixed(2));
+    }
+  }
+
+  const specUsed: 'fft' | 'welch' = params.spectrum_method === 'welch' ? 'welch' : 'fft';
+  const activeFreqs = specUsed === 'welch' && welchFreqs.length > 0 ? welchFreqs : freqs;
+  const activeMags = specUsed === 'welch' && welchMagnitudes.length > 0 ? welchMagnitudes : magnitudes;
+  const peakFreq = specUsed === 'welch' && peakFreqWelch !== null ? peakFreqWelch : peakFreqFft;
+  const peakMag = specUsed === 'welch' && peakFreqWelch !== null ? peakMagWelch : peakMagFft;
+
   let snr: number | null = null;
-  if (magnitudes.length > 3 && peakMag > 0) {
-    const sorted = [...magnitudes].sort((a, b) => a - b);
+  let snrDb: number | null = null;
+  if (activeMags.length > 3 && peakMag > 0 && peakFreq !== null) {
+    const sorted = [...activeMags].sort((a, b) => a - b);
     const median = sorted[Math.floor(sorted.length / 2)];
     snr = Number((peakMag / Math.max(1e-6, median)).toFixed(1));
+
+    let sigPow = 0;
+    let noisePow = 0;
+    let sigBins = 0;
+    let noiseBins = 0;
+    for (let i = 0; i < activeFreqs.length; i++) {
+      const f = activeFreqs[i];
+      const p = activeMags[i] * activeMags[i];
+      if (Math.abs(f - peakFreq) <= Math.max(0.15, 0.08 * peakFreq)) {
+        sigPow += p;
+        sigBins++;
+      } else if (f >= params.f_low * 0.7 && f <= params.f_high * 1.5) {
+        noisePow += p;
+        noiseBins++;
+      }
+    }
+    const avgSig = sigPow / Math.max(1, sigBins);
+    const avgNoise = noisePow / Math.max(1, noiseBins);
+    snrDb = Number((10 * Math.log10(Math.max(1e-12, avgSig) / Math.max(1e-12, avgNoise))).toFixed(1));
   }
+
+  const harmonicsHz = extractHarmonicsHz(activeFreqs, activeMags, params.f_low, params.f_high);
 
   const peakBpm =
     peakFreq !== null && peakFreq >= 0.45 && peakFreq <= 3.5
       ? Number((peakFreq * 60).toFixed(1))
       : null;
 
-  const spectrogram = computeStftSpectrogram(waveform, fps, params.f_high, maxFreqShow);
+  // Dual-band vitals: secondary respiratory estimate (0.15–0.5 Hz) & HRV RMSSD
+  let breathingRpm: number | null = null;
+  if (rawUnfiltered.length >= Math.round(effFps * 4) && effFps >= 8) {
+    const brSeries = Array.from({ length: rawUnfiltered.length }, (_, t) =>
+      Float32Array.from([rawUnfiltered[t]]),
+    );
+    applyTemporalFilterInPlace(brSeries, effFps, 0.15, 0.55, 'butterworth');
+    const brWave = brSeries.map((s) => s[0]);
+    const brWelch = computeWelchPSD(brWave, effFps);
+    let brPeakF = 0;
+    let brPeakM = -1;
+    for (let i = 0; i < brWelch.freqs.length; i++) {
+      const f = brWelch.freqs[i];
+      if (f >= 0.15 && f <= 0.55 && brWelch.magnitudes[i] > brPeakM) {
+        brPeakM = brWelch.magnitudes[i];
+        brPeakF = f;
+      }
+    }
+    if (brPeakF > 0 && brPeakM > 1e-7) {
+      breathingRpm = Number((brPeakF * 60).toFixed(1));
+    }
+  }
+
+  const hrvRmssdMs =
+    params.mode === 'color' || (params.f_low <= 1.2 && params.f_high >= 2.0)
+      ? estimateHrvRmssd(rawUnfiltered, effFps)
+      : null;
+
+  // 2D Trajectory Orbit around center of stabilized frames / ROI center
+  let orbitDx: number[] | null = null;
+  let orbitDy: number[] | null = null;
+  if (params.mode === 'motion' && nFrames >= 8 && fullW >= 16 && fullH >= 16) {
+    const box = params.roi
+      ? scaleAndClampRoi(params.roi, origSize, [fullW, fullH])
+      : null;
+    const cx = box ? box[0] + box[2] * 0.5 : fullW * 0.5;
+    const cy = box ? box[1] + box[3] * 0.5 : fullH * 0.5;
+    const { ux, uy } = trackProbeDisplacementLkFloat3(stabRgbF3, fullW, fullH, cx, cy, refIdx);
+    const uxVol = Array.from({ length: nFrames }, (_, t) => Float32Array.from([ux[t]]));
+    const uyVol = Array.from({ length: nFrames }, (_, t) => Float32Array.from([uy[t]]));
+    applyTemporalFilterInPlace(uxVol, fps, params.f_low, params.f_high, params.filter_type);
+    applyTemporalFilterInPlace(uyVol, fps, params.f_low, params.f_high, params.filter_type);
+    orbitDx = uxVol.map((v) => Number(v[0].toFixed(4)));
+    orbitDy = uyVol.map((v) => Number(v[0].toFixed(4)));
+  }
+
+  const spatialMaps = computeSpatialMapsFloat3(
+    stabRgbF3,
+    fullW,
+    fullH,
+    fps,
+    params.f_low,
+    params.f_high,
+    refIdx,
+  );
+
+  // Anomaly Alerts
+  const anomalyAlerts: AnomalyAlert[] = [];
+  if (snrDb !== null && snrDb < 3.0) {
+    anomalyAlerts.push({
+      level: 'warning',
+      code: 'low_snr',
+      message: `Low SNR (${snrDb.toFixed(1)} dB) in band ${params.f_low.toFixed(1)}–${params.f_high.toFixed(1)} Hz.`,
+    });
+  }
+  if (harmonicsHz.length >= 2 && peakFreq !== null) {
+    const h2 = harmonicsHz.find((h) => Math.abs(h - peakFreq) > 0.25);
+    if (h2 !== undefined && Math.abs(h2 - 2 * peakFreq) < 0.35) {
+      anomalyAlerts.push({
+        level: 'info',
+        code: 'harmonic_distortion',
+        message: `2nd harmonic (${h2.toFixed(2)} Hz) detected alongside ${peakFreq.toFixed(2)} Hz fundamental.`,
+      });
+    }
+  }
+  if (flaggedCount > 0) {
+    anomalyAlerts.push({
+      level: 'warning',
+      code: 'motion_spike',
+      message: `${flaggedCount} outlier frame(s) attenuated due to sudden shake or lighting change.`,
+    });
+  }
+  if (vfrResampled) {
+    anomalyAlerts.push({
+      level: 'info',
+      code: 'vfr_resampled',
+      message: `Variable frame rate compensated via uniform temporal resampling (~${effFps.toFixed(1)} fps).`,
+    });
+  }
+
+  const spectrogram = computeSTFT(waveform, effFps, params.f_high, maxFreqShow);
   const probeSignals = computeProbeSignalsFloat3(
     stabRgbF3,
     fullW,
@@ -2388,13 +3227,26 @@ function computeSignalSpectrum(
   );
 
   return {
-    times,
+    times: finalTimes,
     waveform,
     freqs,
     magnitudes,
     peak_freq_hz: peakFreq,
     peak_bpm: peakBpm,
     snr,
+    snr_db: snrDb,
+    spectrum_method_used: specUsed,
+    welch_freqs: welchFreqs,
+    welch_magnitudes: welchMagnitudes,
+    harmonics_hz: harmonicsHz,
+    audio_waveform: audioWaveform ?? undefined,
+    orbit_dx: orbitDx ?? undefined,
+    orbit_dy: orbitDy ?? undefined,
+    spatial_maps: spatialMaps,
+    breathing_rpm: breathingRpm,
+    hrv_rmssd_ms: hrvRmssdMs,
+    anomaly_alerts: anomalyAlerts,
+    vfr_resampled: vfrResampled,
     spectrogram,
     probe_signals: probeSignals,
     rppg_method_used: rppgUsed,
@@ -2673,13 +3525,23 @@ export function runBrowserEvmPipeline(
   const stabYiq = cleanedFramesRgbF3.map(float3RgbToYiq);
   const useDeblock = params.deblock_denoise !== false && params.mode === 'motion';
 
-  const runMotionDelta = (vol: Float32Array[], vw: number, vh: number) => {
+  const runMotionDelta = (
+    vol: Float32Array[],
+    vw: number,
+    vh: number,
+  ): { deltaYiq: Float32Array[]; audioWaveform: number[] | null } => {
     const cleanVol = useDeblock ? deblockFloat3Yiq(vol, vw, vh) : vol;
     if (params.motion_algorithm === 'acceleration') {
-      return computeAccelerationDeltaYiq(cleanVol, vw, vh, effectiveFps, params);
+      return {
+        deltaYiq: computeAccelerationDeltaYiq(cleanVol, vw, vh, effectiveFps, params),
+        audioWaveform: null,
+      };
     }
     if (params.motion_algorithm === 'linear') {
-      return computeLinearMotionDeltaYiq(cleanVol, vw, vh, effectiveFps, params);
+      return {
+        deltaYiq: computeLinearMotionDeltaYiq(cleanVol, vw, vh, effectiveFps, params),
+        audioWaveform: null,
+      };
     }
     return computeRieszMotionDeltaYiq(cleanVol, vw, vh, effectiveFps, params);
   };
@@ -2693,6 +3555,16 @@ export function runBrowserEvmPipeline(
     const roiRgb = refinedRoiRgbF3 ?? cropFloat3Roi(cleanedFramesRgbF3, width, scaledRoi);
     const roiYiq = roiRgb.map(float3RgbToYiq);
 
+    let roiAudioWave: number[] | null = null;
+    let roiDelta: Float32Array[];
+    if (params.mode === 'color') {
+      roiDelta = computeColorDeltaYiq(roiYiq, rw, rh, effectiveFps, params);
+    } else {
+      const mRes = runMotionDelta(roiYiq, rw, rh);
+      roiDelta = mRes.deltaYiq;
+      roiAudioWave = mRes.audioWaveform;
+    }
+
     signalAnalysis = computeSignalSpectrum(
       roiRgb,
       roiYiq,
@@ -2705,12 +3577,9 @@ export function runBrowserEvmPipeline(
       refIdx,
       origSize,
       params,
+      roiAudioWave,
+      flaggedFrames.length,
     );
-
-    const roiDelta =
-      params.mode === 'color'
-        ? computeColorDeltaYiq(roiYiq, rw, rh, effectiveFps, params)
-        : runMotionDelta(roiYiq, rw, rh);
 
     if (params.mode === 'color' && params.compensate_exposure) {
       const bgSeries = stabYiq.map((fr) => {
@@ -2758,6 +3627,28 @@ export function runBrowserEvmPipeline(
     const feather = isObjectTrack
       ? createEllipticalForegroundFeatherMask(framesRgba[refIdx], width, height, scaledRoi, 8)
       : createFeatherMask(rw, rh, 8);
+
+    const brushWeights = buildBrushMaskWeights(
+      params.brush_mask,
+      rw,
+      rh,
+      width,
+      height,
+      scaledRoi,
+    );
+    if (brushWeights) {
+      for (let i = 0; i < feather.length; i++) {
+        feather[i] *= brushWeights[i];
+      }
+    }
+    if (params.mode === 'color' && params.apply_skin_mask_video) {
+      const { mask, pct } = computeSkinMaskRgbFloat3(roiRgb[Math.min(refIdx, nFrames - 1)], rw, rh);
+      if (pct >= 5.0) {
+        for (let i = 0; i < feather.length; i++) {
+          feather[i] *= mask[i] ? 1.0 : 0.1;
+        }
+      }
+    }
 
     if (refinedRoiRgbF3 && params.output_stabilized) {
       for (let t = 0; t < nFrames; t++) {
@@ -2818,6 +3709,15 @@ export function runBrowserEvmPipeline(
     const analysisRgb = cropFloat3Roi(cleanedFramesRgbF3, width, analysisBox);
     const analysisYiq = analysisRgb.map(float3RgbToYiq);
 
+    let fullAudioWave: number[] | null = null;
+    if (params.mode === 'color') {
+      deltaYiq = computeColorDeltaYiq(stabYiq, width, height, effectiveFps, params);
+    } else {
+      const mRes = runMotionDelta(stabYiq, width, height);
+      deltaYiq = mRes.deltaYiq;
+      fullAudioWave = mRes.audioWaveform;
+    }
+
     signalAnalysis = computeSignalSpectrum(
       analysisRgb,
       analysisYiq,
@@ -2830,12 +3730,40 @@ export function runBrowserEvmPipeline(
       refIdx,
       origSize,
       params,
+      fullAudioWave,
+      flaggedFrames.length,
     );
 
-    deltaYiq =
-      params.mode === 'color'
-        ? computeColorDeltaYiq(stabYiq, width, height, effectiveFps, params)
-        : runMotionDelta(stabYiq, width, height);
+    const brushWeightsFull = buildBrushMaskWeights(
+      params.brush_mask,
+      width,
+      height,
+      width,
+      height,
+      null,
+    );
+    const skinInfoFull =
+      params.mode === 'color' && params.apply_skin_mask_video
+        ? computeSkinMaskRgbFloat3(cleanedFramesRgbF3[Math.min(refIdx, nFrames - 1)], width, height)
+        : null;
+    const applySkinFull = skinInfoFull !== null && skinInfoFull.pct >= 5.0;
+
+    if (brushWeightsFull || applySkinFull) {
+      for (let t = 0; t < nFrames; t++) {
+        const d = deltaYiq[t];
+        for (let p = 0; p < width * height; p++) {
+          let w = brushWeightsFull ? brushWeightsFull[p] : 1;
+          if (applySkinFull && skinInfoFull) {
+            w *= skinInfoFull.mask[p] ? 1.0 : 0.1;
+          }
+          if (w < 0.999) {
+            d[p * 3] *= w;
+            d[p * 3 + 1] *= w;
+            d[p * 3 + 2] *= w;
+          }
+        }
+      }
+    }
 
     if (params.reject_outlier_frames !== false && flaggedFrames.length > 0) {
       for (let t = 0; t < nFrames; t++) {

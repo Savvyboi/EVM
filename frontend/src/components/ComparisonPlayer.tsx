@@ -1,27 +1,38 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
+  BookmarkPlus,
   CheckCircle2,
   Columns2,
   Crosshair,
   Download,
   Flame,
   Gauge,
+  HeartPulse,
   Info,
   Loader2,
+  Map as MapIcon,
   Pause,
   Play,
   Repeat,
   ShieldCheck,
   Sparkles,
   SplitSquareHorizontal,
+  Square,
+  Volume2,
   Waves,
 } from 'lucide-react';
-import type { JobMetrics, ProbeSignal, UploadResponse } from '../api/client';
+import type { JobMetrics, ProbeSignal, ScaleCalibration, UploadResponse } from '../api/client';
 import {
   exportAnnotatedFramesToVideoBlob,
   exportFramesToVideoBlob,
 } from '../engine/videoExport';
+import {
+  encodeWavBlob,
+  playVibrationAudio,
+  prepareAudioSamples,
+} from '../engine/visualAudio';
 import { SignalChart } from './SignalChart';
 
 interface ComparisonPlayerProps {
@@ -33,12 +44,23 @@ interface ComparisonPlayerProps {
   frameFps?: number;
   fLow: number;
   fHigh: number;
+  calibration?: ScaleCalibration | null;
   metrics: JobMetrics | null;
   onExportCsv?: () => void;
   onExportJson?: () => void;
+  onSaveSession?: () => void;
 }
 
-type ViewMode = 'side_by_side' | 'wipe' | 'heatmap' | 'ods_phase';
+type ViewMode =
+  | 'side_by_side'
+  | 'wipe'
+  | 'amplified'
+  | 'residual'
+  | 'freq_map'
+  | 'phase_map'
+  | 'kymograph'
+  | 'heatmap'
+  | 'ods_phase';
 
 function formatSeconds(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00.0';
@@ -181,6 +203,39 @@ function drawOdsQuiverArrows(
   ctxOverlay.restore();
 }
 
+function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) {
+    r = c;
+    g = x;
+  } else if (h < 120) {
+    r = x;
+    g = c;
+  } else if (h < 180) {
+    g = c;
+    b = x;
+  } else if (h < 240) {
+    g = x;
+    b = c;
+  } else if (h < 300) {
+    r = x;
+    b = c;
+  } else {
+    r = c;
+    b = x;
+  }
+  return [
+    Math.round((r + m) * 255),
+    Math.round((g + m) * 255),
+    Math.round((b + m) * 255),
+  ];
+}
+
 export function ComparisonPlayer({
   video,
   resultUrl,
@@ -190,9 +245,11 @@ export function ComparisonPlayer({
   frameFps,
   fLow,
   fHigh,
+  calibration = null,
   metrics,
   onExportCsv,
   onExportJson,
+  onSaveSession,
 }: ComparisonPlayerProps) {
   const isBrowserFramesMode = Boolean(
     magnifiedFrames &&
@@ -209,9 +266,19 @@ export function ComparisonPlayer({
   const magCanvasRef = useRef<HTMLCanvasElement>(null);
   const wipeCanvasRef = useRef<HTMLCanvasElement>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
+  const kymoStripCanvasRef = useRef<HTMLCanvasElement>(null);
+  const audioStopRef = useRef<(() => void) | null>(null);
 
   const [viewMode, setViewMode] = useState<ViewMode>('side_by_side');
   const [wipePercent, setWipePercent] = useState(50);
+  const [residualGain, setResidualGain] = useState(5);
+  const [residualColormap, setResidualColormap] = useState<'diverging' | 'gray'>('diverging');
+  const [kymoAxis, setKymoAxis] = useState<'horizontal' | 'vertical'>('horizontal');
+  const [kymoSliceFrac, setKymoSliceFrac] = useState(0.5);
+  const [audioSpeed, setAudioSpeed] = useState<1 | 10 | 50>(10);
+  const [isPlayingAudio, setIsPlayingAudio] = useState(false);
+  const [includeHud, setIncludeHud] = useState(true);
+  const [sessionSavedToast, setSessionSavedToast] = useState(false);
   const [isPlaying, setIsPlaying] = useState(isBrowserFramesMode);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(video.duration_seconds || 0);
@@ -324,6 +391,13 @@ export function ComparisonPlayer({
           mCtx.drawImage(magC, 0, 0);
           if (probes.length > 0) drawProbePins(mCtx, probes, pScaleX, pScaleY);
         }
+      } else if (viewMode === 'amplified') {
+        const hCtx = heatmapCanvasRef.current?.getContext('2d');
+        if (hCtx) {
+          hCtx.drawImage(magC, 0, 0);
+          if (box) drawTrackingReticle(hCtx, box);
+          if (probes.length > 0) drawProbePins(hCtx, probes, pScaleX, pScaleY);
+        }
       } else if (viewMode === 'wipe') {
         const ctx = wipeCanvasRef.current?.getContext('2d');
         if (ctx) {
@@ -339,6 +413,103 @@ export function ComparisonPlayer({
           ctx.drawImage(magC, 0, 0);
           ctx.restore();
           if (probes.length > 0) drawProbePins(ctx, probes, pScaleX, pScaleY);
+        }
+      } else if (viewMode === 'residual') {
+        const hCanvas = heatmapCanvasRef.current;
+        const hCtx = hCanvas?.getContext('2d');
+        if (hCtx) {
+          const rData = heatImgData.data;
+          for (let i = 0; i < origRgba.length; i += 4) {
+            const dr = (magRgba[i] - origRgba[i]) * residualGain;
+            const dg = (magRgba[i + 1] - origRgba[i + 1]) * residualGain;
+            const db = (magRgba[i + 2] - origRgba[i + 2]) * residualGain;
+            const lum = 0.299 * dr + 0.587 * dg + 0.114 * db;
+            if (residualColormap === 'gray') {
+              const v = Math.min(255, Math.max(0, Math.round(128 + lum)));
+              rData[i] = v;
+              rData[i + 1] = v;
+              rData[i + 2] = v;
+            } else {
+              const mag = Math.min(1, Math.abs(lum) / 96);
+              if (lum >= 0) {
+                rData[i] = 24;
+                rData[i + 1] = Math.round(40 + 185 * mag);
+                rData[i + 2] = Math.round(80 + 175 * mag);
+              } else {
+                rData[i] = Math.round(80 + 175 * mag);
+                rData[i + 1] = Math.round(32 + 95 * (1 - mag));
+                rData[i + 2] = Math.round(60 + 110 * mag);
+              }
+            }
+            rData[i + 3] = 255;
+          }
+          heatCtx.putImageData(heatImgData, 0, 0);
+          hCtx.drawImage(offscreenCanvases.heatC, 0, 0);
+          if (box) drawTrackingReticle(hCtx, box);
+        }
+      } else if ((viewMode === 'freq_map' || viewMode === 'phase_map') && metrics?.signal_analysis?.spatial_maps) {
+        const sm = metrics.signal_analysis.spatial_maps;
+        const hCanvas = heatmapCanvasRef.current;
+        const hCtx = hCanvas?.getContext('2d');
+        if (hCtx) {
+          hCtx.drawImage(magC, 0, 0);
+          const mapC = document.createElement('canvas');
+          mapC.width = sm.grid_w;
+          mapC.height = sm.grid_h;
+          const mCtx = mapC.getContext('2d');
+          if (mCtx) {
+            const img = mCtx.createImageData(sm.grid_w, sm.grid_h);
+            const fSpan = Math.max(0.1, fHigh - fLow);
+            for (let c = 0; c < sm.grid_w * sm.grid_h; c++) {
+              const amp = sm.amp_norm[c] ?? 0;
+              const o = c * 4;
+              if (viewMode === 'freq_map') {
+                const normF = Math.min(1, Math.max(0, ((sm.dom_freq_hz[c] ?? fLow) - fLow) / fSpan));
+                const [r, g, b] = infernoColor(normF);
+                img.data[o] = r;
+                img.data[o + 1] = g;
+                img.data[o + 2] = b;
+                img.data[o + 3] = Math.round(70 + amp * 150);
+              } else {
+                const phDeg = ((sm.phase_offset_rad[c] ?? 0) * 180) / Math.PI;
+                const ph = ((phDeg + 180) % 360 + 360) % 360;
+                const [r, g, b] = hsvToRgb(ph, 0.9, 0.95);
+                img.data[o] = r;
+                img.data[o + 1] = g;
+                img.data[o + 2] = b;
+                img.data[o + 3] = Math.round(65 + amp * 145);
+              }
+            }
+            mCtx.putImageData(img, 0, 0);
+            hCtx.save();
+            hCtx.imageSmoothingEnabled = true;
+            hCtx.drawImage(mapC, 0, 0, fWidth, fHeight);
+            hCtx.restore();
+          }
+          if (box) drawTrackingReticle(hCtx, box);
+          if (probes.length > 0) drawProbePins(hCtx, probes, pScaleX, pScaleY);
+        }
+      } else if (viewMode === 'kymograph') {
+        const hCtx = heatmapCanvasRef.current?.getContext('2d');
+        if (hCtx) {
+          hCtx.drawImage(magC, 0, 0);
+          hCtx.save();
+          hCtx.strokeStyle = '#22c55e';
+          hCtx.lineWidth = 2;
+          hCtx.setLineDash([6, 3]);
+          hCtx.beginPath();
+          if (kymoAxis === 'horizontal') {
+            const sy = Math.round(kymoSliceFrac * (fHeight - 1));
+            hCtx.moveTo(0, sy);
+            hCtx.lineTo(fWidth, sy);
+          } else {
+            const sx = Math.round(kymoSliceFrac * (fWidth - 1));
+            hCtx.moveTo(sx, 0);
+            hCtx.lineTo(sx, fHeight);
+          }
+          hCtx.stroke();
+          hCtx.restore();
+          if (probes.length > 0) drawProbePins(hCtx, probes, pScaleX, pScaleY);
         }
       } else if (viewMode === 'ods_phase') {
         const hCanvas = heatmapCanvasRef.current;
@@ -388,8 +559,15 @@ export function ComparisonPlayer({
       magnifiedFrames,
       fWidth,
       fHeight,
+      fLow,
+      fHigh,
       viewMode,
       wipePercent,
+      residualGain,
+      residualColormap,
+      kymoAxis,
+      kymoSliceFrac,
+      metrics?.signal_analysis?.spatial_maps,
       showTrackBox,
       trackedBoxes,
       probes,
@@ -405,6 +583,56 @@ export function ComparisonPlayer({
     if (!isBrowserFramesMode) return;
     drawBrowserFrameAt(currentFrameIdx);
   }, [isBrowserFramesMode, currentFrameIdx, drawBrowserFrameAt]);
+
+  // Render live interactive Kymograph strip (X-T or Y-T) purely from magnifiedFrames
+  useEffect(() => {
+    if (viewMode !== 'kymograph' || !magnifiedFrames || magnifiedFrames.length < 2) return;
+    const kc = kymoStripCanvasRef.current;
+    if (!kc) return;
+    const nT = magnifiedFrames.length;
+    const spatialLen = kymoAxis === 'horizontal' ? fWidth : fHeight;
+    kc.width = nT;
+    kc.height = spatialLen;
+    const kctx = kc.getContext('2d');
+    if (!kctx) return;
+
+    const img = kctx.createImageData(nT, spatialLen);
+    if (kymoAxis === 'horizontal') {
+      const sy = Math.min(fHeight - 1, Math.max(0, Math.round(kymoSliceFrac * (fHeight - 1))));
+      for (let t = 0; t < nT; t++) {
+        const fr = magnifiedFrames[t];
+        for (let x = 0; x < fWidth; x++) {
+          const src = (sy * fWidth + x) * 4;
+          const dst = (x * nT + t) * 4;
+          img.data[dst] = fr[src];
+          img.data[dst + 1] = fr[src + 1];
+          img.data[dst + 2] = fr[src + 2];
+          img.data[dst + 3] = 255;
+        }
+      }
+    } else {
+      const sx = Math.min(fWidth - 1, Math.max(0, Math.round(kymoSliceFrac * (fWidth - 1))));
+      for (let t = 0; t < nT; t++) {
+        const fr = magnifiedFrames[t];
+        for (let y = 0; y < fHeight; y++) {
+          const src = (y * fWidth + sx) * 4;
+          const dst = (y * nT + t) * 4;
+          img.data[dst] = fr[src];
+          img.data[dst + 1] = fr[src + 1];
+          img.data[dst + 2] = fr[src + 2];
+          img.data[dst + 3] = 255;
+        }
+      }
+    }
+    kctx.putImageData(img, 0, 0);
+  }, [viewMode, magnifiedFrames, fWidth, fHeight, kymoAxis, kymoSliceFrac]);
+
+  useEffect(() => {
+    return () => {
+      audioStopRef.current?.();
+      audioStopRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isBrowserFramesMode || !isPlaying || totalFrames === 0) return;
@@ -667,6 +895,8 @@ export function ComparisonPlayer({
         playFps,
         metrics,
         [video.width, video.height],
+        calibration,
+        includeHud,
       );
       triggerDownload(blob, `${video.video_id}_annotated.${extension}`);
     } catch (err) {
@@ -674,6 +904,37 @@ export function ComparisonPlayer({
     } finally {
       setIsExportingAnnotated(false);
     }
+  };
+
+  const audioWaveSource =
+    metrics?.signal_analysis?.audio_waveform && metrics.signal_analysis.audio_waveform.length > 8
+      ? metrics.signal_analysis.audio_waveform
+      : metrics?.signal_analysis?.waveform && metrics.signal_analysis.waveform.length > 8
+        ? metrics.signal_analysis.waveform
+        : null;
+
+  const handleToggleAudio = () => {
+    if (isPlayingAudio) {
+      audioStopRef.current?.();
+      audioStopRef.current = null;
+      setIsPlayingAudio(false);
+      return;
+    }
+    if (!audioWaveSource) return;
+    const ctrl = playVibrationAudio(audioWaveSource, effectiveSignalFps, audioSpeed);
+    audioStopRef.current = ctrl.stop;
+    setIsPlayingAudio(true);
+    window.setTimeout(() => {
+      setIsPlayingAudio(false);
+      audioStopRef.current = null;
+    }, Math.max(300, Math.round(ctrl.durationSec * 1000) + 120));
+  };
+
+  const handleExportWav = () => {
+    if (!audioWaveSource) return;
+    const samples = prepareAudioSamples(audioWaveSource, effectiveSignalFps, audioSpeed, 44100);
+    const wavBlob = encodeWavBlob(samples, 44100);
+    triggerDownload(wavBlob, `${video.video_id}_visual_mic_${audioSpeed}x.wav`);
   };
 
   const effectiveDuration = Math.max(
@@ -752,58 +1013,44 @@ export function ComparisonPlayer({
           )}
 
           <div className="inline-flex flex-wrap rounded-xl bg-[var(--bg-surface-muted)] p-1">
-            <button
-              type="button"
-              onClick={() => setViewMode('side_by_side')}
-              aria-pressed={viewMode === 'side_by_side'}
-              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                viewMode === 'side_by_side'
-                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Side-by-Side
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('wipe')}
-              aria-pressed={viewMode === 'wipe'}
-              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                viewMode === 'wipe'
-                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <SplitSquareHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-              Wipe
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('heatmap')}
-              aria-pressed={viewMode === 'heatmap'}
-              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                viewMode === 'heatmap'
-                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Flame className="h-3.5 w-3.5" aria-hidden="true" />
-              Heatmap
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('ods_phase')}
-              aria-pressed={viewMode === 'ods_phase'}
-              className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                viewMode === 'ods_phase'
-                  ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Waves className="h-3.5 w-3.5" aria-hidden="true" />
-              ODS Phase
-            </button>
+            {(
+              [
+                { id: 'side_by_side', label: 'Side-by-Side', icon: Columns2 },
+                { id: 'wipe', label: 'Wipe', icon: SplitSquareHorizontal },
+                { id: 'amplified', label: 'Amplified', icon: Play },
+                { id: 'residual', label: 'Residual', icon: Flame },
+                { id: 'heatmap', label: 'Heatmap', icon: Flame },
+                { id: 'ods_phase', label: 'ODS Phase', icon: Waves },
+                ...(metrics?.signal_analysis?.spatial_maps
+                  ? [
+                      { id: 'freq_map' as const, label: 'Freq Map', icon: MapIcon },
+                      { id: 'phase_map' as const, label: 'Phase Map', icon: Activity },
+                    ]
+                  : []),
+                ...(isBrowserFramesMode
+                  ? [{ id: 'kymograph' as const, label: 'Kymograph', icon: Columns2 }]
+                  : []),
+              ] as const
+            ).map((item) => {
+              const IconComp = item.icon;
+              const active = viewMode === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setViewMode(item.id)}
+                  aria-pressed={active}
+                  className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold transition ${
+                    active
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)] shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <IconComp className="h-3.5 w-3.5" aria-hidden="true" />
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
 
           {isBrowserFramesMode ? (
@@ -830,7 +1077,7 @@ export function ComparisonPlayer({
                 type="button"
                 onClick={handleBrowserAnnotatedDownload}
                 disabled={isExportingAnnotated}
-                title="Download MP4 with waveform, Hz/BPM bar, and sensor pins burned in"
+                title="Download MP4 with optional telemetry HUD & calibration scale bar"
                 className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-muted)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] transition hover:border-[var(--accent-color)] disabled:cursor-wait disabled:opacity-70"
               >
                 {isExportingAnnotated ? (
@@ -840,6 +1087,14 @@ export function ComparisonPlayer({
                 )}
                 Annotated
               </button>
+              <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={includeHud}
+                  onChange={(e) => setIncludeHud(e.target.checked)}
+                />
+                HUD
+              </label>
             </div>
           ) : (
             resultUrl && (
@@ -1057,9 +1312,110 @@ export function ComparisonPlayer({
             <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-black/75 px-2.5 py-1 text-[11px] font-semibold text-white">
               {viewMode === 'ods_phase'
                 ? 'ODS Signed Phase (Cyan = +Phase, Magenta = −Phase) & Quiver'
-                : 'Activity Heatmap (|Magnified − Original|)'}
+                : viewMode === 'residual'
+                  ? `Pure Motion/Color Residual (${residualGain}×)`
+                  : viewMode === 'freq_map'
+                    ? `Spatial Dominant Frequency (${fLow.toFixed(1)}–${fHigh.toFixed(1)} Hz)`
+                    : viewMode === 'phase_map'
+                      ? 'Spatial Phase Lag Distribution (-180° to +180°)'
+                      : viewMode === 'kymograph'
+                        ? `Interactive Kymograph Slice (${kymoAxis === 'horizontal' ? 'Row Y' : 'Col X'} = ${Math.round(kymoSliceFrac * 100)}%)`
+                        : viewMode === 'amplified'
+                          ? 'Magnified Full Frame'
+                          : 'Activity Heatmap (|Magnified − Original|)'}
             </span>
           </div>
+
+          {viewMode === 'residual' && (
+            <div className="mx-auto flex w-full max-w-4xl flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 px-3 py-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-[var(--text-secondary)]">Residual Gain:</span>
+                <input
+                  type="range"
+                  min={1}
+                  max={15}
+                  step={1}
+                  value={residualGain}
+                  onChange={(e) => setResidualGain(Number(e.target.value))}
+                  className="w-28"
+                />
+                <span className="font-mono font-semibold">{residualGain}&times;</span>
+              </div>
+              <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setResidualColormap('diverging')}
+                  className={`cursor-pointer rounded px-2 py-0.5 font-semibold ${
+                    residualColormap === 'diverging'
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Diverging Cyan/Pink
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResidualColormap('gray')}
+                  className={`cursor-pointer rounded px-2 py-0.5 font-semibold ${
+                    residualColormap === 'gray'
+                      ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  Grayscale
+                </button>
+              </div>
+            </div>
+          )}
+
+          {viewMode === 'kymograph' && isBrowserFramesMode && (
+            <div className="mx-auto flex w-full max-w-4xl flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/60 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setKymoAxis('horizontal')}
+                    className={`cursor-pointer rounded px-2.5 py-1 font-semibold ${
+                      kymoAxis === 'horizontal'
+                        ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    Horizontal Row (X-T)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setKymoAxis('vertical')}
+                    className={`cursor-pointer rounded px-2.5 py-1 font-semibold ${
+                      kymoAxis === 'vertical'
+                        ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    Vertical Col (Y-T)
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[var(--text-secondary)]">Slice Position</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={kymoSliceFrac}
+                    onChange={(e) => setKymoSliceFrac(Number(e.target.value))}
+                    className="w-32"
+                  />
+                  <span className="font-mono font-semibold">{Math.round(kymoSliceFrac * 100)}%</span>
+                </div>
+              </div>
+              <canvas
+                ref={kymoStripCanvasRef}
+                className="h-32 w-full rounded-lg border border-[var(--border-strong)] bg-black"
+                aria-label="Kymograph space-time oscillation diagram"
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -1237,13 +1593,130 @@ export function ComparisonPlayer({
         </div>
       )}
 
-      {/* Waveform, Virtual Sensors, FFT Spectrum & STFT Spectrogram */}
+      {/* Dual-Band Vitals Badges, Visual Microphone & Save Session Bar */}
+      {(metrics?.signal_analysis || onSaveSession) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)]/50 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {metrics?.signal_analysis?.peak_bpm != null && (
+              <span className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 font-mono font-semibold text-rose-400">
+                <HeartPulse className="h-3.5 w-3.5" aria-hidden="true" />
+                {metrics.signal_analysis.peak_bpm.toFixed(1)} BPM
+              </span>
+            )}
+            {metrics?.signal_analysis?.hrv_rmssd_ms != null && (
+              <span className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 font-mono font-semibold text-rose-300">
+                HRV RMSSD {metrics.signal_analysis.hrv_rmssd_ms.toFixed(1)} ms
+              </span>
+            )}
+            {metrics?.signal_analysis?.breathing_rpm != null && (
+              <span className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 font-mono font-semibold text-sky-300">
+                Breathing {metrics.signal_analysis.breathing_rpm.toFixed(1)} RPM
+              </span>
+            )}
+            {metrics?.signal_analysis?.snr_db != null && (
+              <span className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono font-semibold text-[var(--text-secondary)]">
+                SNR {metrics.signal_analysis.snr_db.toFixed(1)} dB
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {audioWaveSource && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleToggleAudio}
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                    isPlayingAudio
+                      ? 'bg-rose-600 text-white'
+                      : 'border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-color)]'
+                  }`}
+                >
+                  {isPlayingAudio ? (
+                    <>
+                      <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                      Stop Audio
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-3.5 w-3.5 text-[var(--accent-color)]" aria-hidden="true" />
+                      Play Vibration Audio
+                    </>
+                  )}
+                </button>
+                <div className="inline-flex rounded-lg bg-[var(--bg-surface)] p-0.5 text-[11px]">
+                  {([1, 10, 50] as const).map((spd) => (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => setAudioSpeed(spd)}
+                      className={`cursor-pointer rounded px-1.5 py-0.5 font-mono font-semibold ${
+                        audioSpeed === spd
+                          ? 'bg-[var(--accent-color)] text-[var(--accent-text)]'
+                          : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {spd}&times;
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportWav}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--accent-color)]"
+                >
+                  <Download className="h-3 w-3" aria-hidden="true" />
+                  Export WAV
+                </button>
+              </div>
+            )}
+
+            {onSaveSession && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveSession();
+                  setSessionSavedToast(true);
+                  window.setTimeout(() => setSessionSavedToast(false), 2000);
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                {sessionSavedToast ? 'Saved!' : 'Save Session'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Anomaly Alert Banner */}
+      {metrics?.signal_analysis?.anomaly_alerts &&
+        metrics.signal_analysis.anomaly_alerts.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {metrics.signal_analysis.anomaly_alerts.map((al, i) => (
+              <div
+                key={`${al.code}-${i}`}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                  al.level === 'warning'
+                    ? 'border-[var(--warning-border)] bg-[var(--warning-bg)] text-[var(--warning-text)]'
+                    : 'border-[var(--border-strong)] bg-[var(--bg-surface-muted)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{al.message}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+      {/* Waveform, Virtual Sensors, FFT Spectrum, Orbit & STFT */}
       {metrics?.signal_analysis && (
         <SignalChart
           analysis={metrics.signal_analysis}
           currentTime={chartTime}
           fLow={fLow}
           fHigh={fHigh}
+          calibration={calibration}
           onExportCsv={onExportCsv}
           onExportJson={onExportJson}
         />

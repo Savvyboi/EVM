@@ -8,6 +8,7 @@ from typing import Callable, Literal
 
 import cv2
 import numpy as np
+from scipy import signal
 
 from app.core.pyramids import (
     build_gaussian_pyramid,
@@ -30,6 +31,8 @@ from app.core.stabilizer import (
 from app.core.temporal_filter import (
     acceleration_temporal_filter,
     apply_temporal_filter,
+    compute_welch_psd,
+    resample_vfr_1d,
 )
 from app.core.video_io import bgr_to_yiq, rgb_to_yiq, yiq_to_bgr, yiq_to_rgb
 
@@ -45,20 +48,26 @@ class EVMConfig:
     pyramid_levels: int = 4
     lambda_c: float = 16.0
     chrom_attenuation: float = 0.1
-    filter_type: Literal["butterworth", "ideal"] = "butterworth"
+    filter_type: Literal["butterworth", "ideal", "acceleration"] = "butterworth"
     stabilize: bool = True
     tracking_mode: Literal["global", "object_track", "roi_crop"] = "global"
     non_rigid_refinement: bool = True
     output_stabilized: bool = True
     roi: tuple[int, int, int, int] | None = None
     motion_algorithm: Literal["riesz", "acceleration", "linear"] = "riesz"
+    directional_mode: Literal["omni", "horizontal", "vertical", "radial", "custom"] = "omni"
+    directional_sharpness: float = 2.0
     motion_axis_deg: float | None = None
     deblock_denoise: bool = True
     reject_outlier_frames: bool = True
     rolling_shutter_correction: bool = False
     rppg_method: Literal["pos", "chrom", "yiq"] = "pos"
     skin_mask_only: bool = True
+    apply_skin_mask_video: bool = False
+    spectrum_method: Literal["fft", "welch"] = "fft"
     capture_fps_override: float | None = None
+    frame_timestamps: list[float] | None = None
+    brush_mask: dict | None = None
     probe_points: list[dict] | None = None
     calibration: dict | None = None
     band_split_stabilization: bool = True
@@ -212,16 +221,18 @@ def _compute_motion_delta_yiq(
             pyr_volumes[l_idx][t] = pyr_t[l_idx]
 
     # Wu et al. spatial-wavelength attenuation to avoid high-frequency ringing
-    delta_param = float(cfg.lambda_c) / (8.0 * (1.0 + max(0.0, float(cfg.alpha))))
+    abs_alpha = abs(float(cfg.alpha))
+    sign_alpha = -1.0 if float(cfg.alpha) < 0.0 else 1.0
+    delta_param = float(cfg.lambda_c) / (8.0 * (1.0 + max(0.0, abs_alpha)))
     lambda_max = float(np.hypot(h, w)) / 3.0
 
     for l_idx in range(eff_levels - 1):
         step_from_coarsest = (eff_levels - 2) - l_idx
         lambda_l = lambda_max / (2.0**step_from_coarsest)
-        alpha_eff = float(
-            np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, cfg.alpha)
+        alpha_eff = sign_alpha * float(
+            np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, abs_alpha)
         )
-        if alpha_eff <= 1e-6:
+        if abs(alpha_eff) <= 1e-6:
             pyr_volumes[l_idx].fill(0.0)
         else:
             filtered = apply_temporal_filter(
@@ -250,8 +261,8 @@ def _compute_riesz_motion_delta_yiq(
     frames_yiq: np.ndarray,
     fps: float,
     cfg: EVMConfig,
-) -> np.ndarray:
-    """Compute amplified YIQ motion magnification delta via Riesz phase-based pyramid (Wadhwa et al., 2014)."""
+) -> tuple[np.ndarray, list[float]]:
+    """Compute amplified/attenuated YIQ motion delta via Riesz phase-based pyramid (Wadhwa et al., 2014)."""
     n_frames, h, w, _ = frames_yiq.shape
     levels = clamp_pyramid_levels(h, w, cfg.pyramid_levels)
 
@@ -269,7 +280,9 @@ def _compute_riesz_motion_delta_yiq(
         for l_idx in range(eff_levels):
             pyr_y[l_idx][t] = pyr_t[l_idx]
 
-    delta_param = float(cfg.lambda_c) / (8.0 * (1.0 + max(0.0, float(cfg.alpha))))
+    abs_alpha = abs(float(cfg.alpha))
+    sign_alpha = -1.0 if float(cfg.alpha) < 0.0 else 1.0
+    delta_param = float(cfg.lambda_c) / (8.0 * (1.0 + max(0.0, abs_alpha)))
     lambda_max = float(np.hypot(h, w)) / 3.0
 
     kx = np.array([[-0.5, 0.0, 0.5]], dtype=np.float32)
@@ -278,13 +291,21 @@ def _compute_riesz_motion_delta_yiq(
     eps_small = np.float32(1e-6)
     max_phase = np.float32(2.5)
 
+    dir_mode = cfg.directional_mode
+    if dir_mode == "omni" and cfg.motion_axis_deg is not None:
+        dir_mode = "custom"
+    sharpness = float(max(1.0, min(8.0, cfg.directional_sharpness)))
+
+    audio_accum = np.zeros(n_frames, dtype=np.float64)
+    audio_weight = 0.0
+
     for l_idx in range(eff_levels - 1):
         step_from_coarsest = (eff_levels - 2) - l_idx
         lambda_l = lambda_max / (2.0**step_from_coarsest)
-        alpha_eff = float(
-            np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, cfg.alpha)
+        alpha_eff = sign_alpha * float(
+            np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, abs_alpha)
         )
-        if alpha_eff <= 1e-6:
+        if abs(alpha_eff) <= 1e-6:
             pyr_y[l_idx].fill(0.0)
             continue
 
@@ -344,18 +365,38 @@ def _compute_riesz_motion_delta_yiq(
         )
         del psi1_vol, psi2_vol
 
+        # Accumulate energy-weighted phase displacement for Visual Microphone before directional gating
+        if l_idx in (0, 1):
+            w_lvl = float(np.mean(A_vol[0])) + 1e-6
+            a_sum = np.sum(A_vol, axis=(1, 2)) + 1e-6
+            lvl_sig = np.sum((d_psi1 + np.float32(0.7) * d_psi2) * A_vol, axis=(1, 2)) / a_sum
+            audio_accum += lvl_sig.astype(np.float64) * w_lvl
+            audio_weight += w_lvl
+
         alpha_f = np.float32(alpha_eff)
         use_noise_gate = bool(cfg.deblock_denoise)
         noise_floor_sq = np.float32(
             max(0.003, min(0.015, float(np.median(A_vol)) * 0.15)) ** 2
         )
-        axis_rad = (
-            np.deg2rad(float(cfg.motion_axis_deg))
-            if cfg.motion_axis_deg is not None
-            else None
-        )
-        cos_ax = np.float32(np.cos(axis_rad)) if axis_rad is not None else np.float32(1.0)
-        sin_ax = np.float32(np.sin(axis_rad)) if axis_rad is not None else np.float32(0.0)
+
+        # Precompute directional unit vector field for this level
+        cos_field: np.ndarray | np.float32 = np.float32(1.0)
+        sin_field: np.ndarray | np.float32 = np.float32(0.0)
+        if dir_mode == "horizontal":
+            cos_field, sin_field = np.float32(1.0), np.float32(0.0)
+        elif dir_mode == "vertical":
+            cos_field, sin_field = np.float32(0.0), np.float32(1.0)
+        elif dir_mode == "radial":
+            yy_l, xx_l = np.mgrid[0:hl, 0:wl].astype(np.float32)
+            dx_l = xx_l - np.float32((wl - 1) * 0.5)
+            dy_l = yy_l - np.float32((hl - 1) * 0.5)
+            rad_d = np.hypot(dx_l, dy_l) + np.float32(1e-6)
+            cos_field = dx_l / rad_d
+            sin_field = dy_l / rad_d
+        elif dir_mode == "custom":
+            ax_r = np.deg2rad(float(cfg.motion_axis_deg or 0.0))
+            cos_field = np.float32(np.cos(ax_r))
+            sin_field = np.float32(np.sin(ax_r))
 
         for t in range(n_frames):
             It = lvl_vol[t]
@@ -372,10 +413,18 @@ def _compute_riesz_motion_delta_yiq(
                 d1 = d1 * gate
                 d2 = d2 * gate
 
-            if axis_rad is not None:
-                proj = d1 * cos_ax + d2 * sin_ax
-                d1 = proj * cos_ax
-                d2 = proj * sin_ax
+            if dir_mode != "omni":
+                if dir_mode == "custom" and sharpness <= 2.01:
+                    # Pure axial vector projection along locked angle
+                    proj = d1 * cos_field + d2 * sin_field
+                    d1 = proj * cos_field
+                    d2 = proj * sin_field
+                else:
+                    r_norm = np.hypot(R1, R2) + eps_small
+                    cos_diff = np.abs((R1 / r_norm) * cos_field + (R2 / r_norm) * sin_field)
+                    w_dir = np.power(cos_diff, sharpness).astype(np.float32)
+                    d1 = d1 * w_dir
+                    d2 = d2 * w_dir
 
             mag = np.hypot(d1, d2)
             over = mag > max_phase
@@ -415,10 +464,10 @@ def _compute_riesz_motion_delta_yiq(
         for l_idx in range(eff_levels - 1):
             step_from_coarsest = (eff_levels - 2) - l_idx
             lambda_l = lambda_max / (2.0**step_from_coarsest)
-            alpha_eff = float(
-                np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, cfg.alpha)
+            alpha_eff = sign_alpha * float(
+                np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, abs_alpha)
             )
-            if alpha_eff <= 1e-6:
+            if abs(alpha_eff) <= 1e-6:
                 pyr_iq[l_idx].fill(0.0)
             else:
                 filtered_iq = apply_temporal_filter(
@@ -437,7 +486,12 @@ def _compute_riesz_motion_delta_yiq(
                 [pyr_iq[l_idx][t] for l_idx in range(eff_levels)]
             )
 
-    return delta_yiq
+    audio_list = (
+        [round(float(v), 6) for v in (audio_accum / max(1e-6, audio_weight))]
+        if audio_weight > 0.0
+        else []
+    )
+    return delta_yiq, audio_list
 
 
 def _compute_acceleration_delta_yiq(
@@ -462,16 +516,18 @@ def _compute_acceleration_delta_yiq(
         for l_idx in range(eff_levels):
             pyr_volumes[l_idx][t] = pyr_t[l_idx]
 
-    delta_param = float(cfg.lambda_c) / (8.0 * (1.0 + max(0.0, float(cfg.alpha))))
+    abs_alpha = abs(float(cfg.alpha))
+    sign_alpha = -1.0 if float(cfg.alpha) < 0.0 else 1.0
+    delta_param = float(cfg.lambda_c) / (8.0 * (1.0 + max(0.0, abs_alpha)))
     lambda_max = float(np.hypot(h, w)) / 3.0
 
     for l_idx in range(eff_levels - 1):
         step_from_coarsest = (eff_levels - 2) - l_idx
         lambda_l = lambda_max / (2.0**step_from_coarsest)
-        alpha_eff = float(
-            np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, cfg.alpha)
+        alpha_eff = sign_alpha * float(
+            np.clip(lambda_l / (8.0 * max(1e-6, delta_param)) - 1.0, 0.0, abs_alpha)
         )
-        if alpha_eff <= 1e-6:
+        if abs(alpha_eff) <= 1e-6:
             pyr_volumes[l_idx].fill(0.0)
         else:
             filtered = acceleration_temporal_filter(
@@ -499,15 +555,16 @@ def _compute_delta_yiq(
     frames_yiq: np.ndarray,
     fps: float,
     cfg: EVMConfig,
-) -> np.ndarray:
+) -> tuple[np.ndarray, list[float] | None]:
     """Dispatch to color, Riesz phase-based motion, acceleration, or linear motion magnification."""
     if cfg.mode == "color":
-        return _compute_color_delta_yiq(frames_yiq, fps=fps, cfg=cfg)
+        return _compute_color_delta_yiq(frames_yiq, fps=fps, cfg=cfg), None
     if cfg.motion_algorithm == "acceleration":
-        return _compute_acceleration_delta_yiq(frames_yiq, fps=fps, cfg=cfg)
+        return _compute_acceleration_delta_yiq(frames_yiq, fps=fps, cfg=cfg), None
     if cfg.motion_algorithm == "linear":
-        return _compute_motion_delta_yiq(frames_yiq, fps=fps, cfg=cfg)
-    return _compute_riesz_motion_delta_yiq(frames_yiq, fps=fps, cfg=cfg)
+        return _compute_motion_delta_yiq(frames_yiq, fps=fps, cfg=cfg), None
+    delta, audio_sig = _compute_riesz_motion_delta_yiq(frames_yiq, fps=fps, cfg=cfg)
+    return delta, (audio_sig if audio_sig else None)
 
 
 def _deblock_frames_f32(frames_f32: np.ndarray) -> np.ndarray:
@@ -773,49 +830,46 @@ def _compute_stft_spectrogram(
     f_high: float,
     max_freq_show: float,
 ) -> dict | None:
-    """Compute a compact time-frequency STFT power grid for UI spectrogram rendering."""
+    """Compute a time-frequency STFT power grid using 75%-overlap Hann windows."""
     n = len(waveform)
     if n < 12 or fps <= 0:
         return None
 
-    win_len = max(12, min(n, int(round(1.25 * fps))))
+    win_len = max(12, min(n, int(round(min(64.0, 1.5 * fps)))))
     if win_len % 2 == 1 and win_len > 12:
         win_len -= 1
-    n_cols = min(32, max(8, n // 2))
-    if n <= win_len:
-        starts = [0]
-    else:
-        starts = [
-            int(round(i * (n - win_len) / max(1, n_cols - 1)))
-            for i in range(n_cols)
-        ]
-
+    noverlap = min(win_len - 1, max(0, int(round(win_len * 0.75))))
     n_fft = max(128, 1 << int(np.ceil(np.log2(win_len * 2))))
-    all_freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(fps))
+
+    f_raw, t_raw, sxx = signal.spectrogram(
+        waveform.astype(np.float64),
+        fs=float(fps),
+        window="hann",
+        nperseg=win_len,
+        noverlap=noverlap,
+        nfft=n_fft,
+        detrend="linear",
+        mode="magnitude",
+    )
     f_limit = min(max_freq_show, max(f_high * 1.4, 6.0))
-    freq_mask = (all_freqs > 0.0) & (all_freqs <= f_limit)
-    if not np.any(freq_mask):
+    freq_mask = (f_raw > 0.0) & (f_raw <= f_limit)
+    if not np.any(freq_mask) or sxx.shape[1] == 0:
         return None
-    freqs = all_freqs[freq_mask]
-    hann = np.hanning(win_len)
 
-    power_cols: list[np.ndarray] = []
-    times: list[float] = []
-    for s in starts:
-        seg = waveform[s : s + win_len].astype(np.float64)
-        seg = (seg - float(np.mean(seg))) * hann
-        spec = np.abs(np.fft.rfft(seg, n=n_fft))[freq_mask]
-        power_cols.append(spec)
-        center_t = (s + 0.5 * (win_len - 1)) / float(fps)
-        times.append(round(float(center_t), 3))
+    freqs = f_raw[freq_mask]
+    power_mat = sxx[freq_mask, :]
+    # Downsample time columns if > 48 so JSON payload stays compact
+    if power_mat.shape[1] > 48:
+        col_idx = np.linspace(0, power_mat.shape[1] - 1, 48).round().astype(int)
+        power_mat = power_mat[:, col_idx]
+        t_raw = t_raw[col_idx]
 
-    power_mat = np.stack(power_cols, axis=1)  # [F, T]
     max_p = float(np.max(power_mat))
     if max_p > 1e-12:
         power_mat = power_mat / max_p
 
     return {
-        "times": times,
+        "times": [round(float(tv), 3) for tv in t_raw],
         "freqs": [round(float(f), 3) for f in freqs],
         "power": [
             [round(float(val), 4) for val in row] for row in power_mat
@@ -903,6 +957,107 @@ def _track_probe_displacement_lk(
 PROBE_COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6", "#06b6d4"]
 
 
+def _calibration_to_um_per_px(
+    calibration: dict | None, sx: float, sy: float
+) -> float | None:
+    if not calibration:
+        return None
+    px_dist = float(calibration.get("px_distance", 0.0)) * 0.5 * (sx + sy)
+    real_val = float(calibration.get("real_mm", 0.0))
+    unit = calibration.get("unit", "mm")
+    if px_dist <= 1e-3 or real_val <= 0.0:
+        return None
+    unit_to_um = {
+        "um": 1.0,
+        "mm": 1000.0,
+        "cm": 10000.0,
+        "in": 25400.0,
+        "mils": 25.4,
+    }.get(str(unit), 1000.0)
+    return (real_val * unit_to_um) / px_dist
+
+
+def _compute_spatial_maps(
+    stab_bgr_f32: np.ndarray,
+    ref_waveform: np.ndarray,
+    fps: float,
+    f_low: float,
+    f_high: float,
+) -> dict | None:
+    """Compute coarse spatial dominant-frequency and phase-offset maps relative to ref_waveform."""
+    n_frames, h, w = stab_bgr_f32.shape[:3]
+    if n_frames < 12 or h < 8 or w < 8 or fps <= 0:
+        return None
+
+    grid_w = min(40, max(12, w // 8))
+    grid_h = min(30, max(10, h // 8))
+    luma = (
+        0.114 * stab_bgr_f32[..., 0]
+        + 0.587 * stab_bgr_f32[..., 1]
+        + 0.299 * stab_bgr_f32[..., 2]
+    ).astype(np.float32)
+
+    down = np.empty((n_frames, grid_h, grid_w), dtype=np.float32)
+    for t in range(n_frames):
+        down[t] = cv2.resize(luma[t], (grid_w, grid_h), interpolation=cv2.INTER_AREA)
+
+    down -= np.mean(down, axis=0, keepdims=True)
+    hann = np.hanning(n_frames).astype(np.float64)
+    n_fft = max(64, 1 << int(np.ceil(np.log2(n_frames * 2))))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(fps))
+    in_band = (freqs >= max(0.05, f_low * 0.85)) & (freqs <= f_high * 1.15)
+    if not np.any(in_band):
+        return None
+    band_idx = np.flatnonzero(in_band)
+
+    ref_spec = np.fft.rfft(
+        (ref_waveform.astype(np.float64) - float(np.mean(ref_waveform))) * hann,
+        n=n_fft,
+    )
+    ref_band_k = int(band_idx[int(np.argmax(np.abs(ref_spec[band_idx])))])
+    ref_phasor = ref_spec[ref_band_k]
+
+    flat = down.reshape(n_frames, grid_h * grid_w).astype(np.float64) * hann[:, None]
+    specs = np.fft.rfft(flat, n=n_fft, axis=0)  # [F, P]
+    band_mags = np.abs(specs[band_idx, :])
+    rel_pk = np.argmax(band_mags, axis=0)
+    pk_bins = band_idx[rel_pk]
+    amp_arr = band_mags[rel_pk, np.arange(grid_h * grid_w)]
+    dom_freq = freqs[pk_bins]
+
+    pix_phasors = specs[ref_band_k, :]
+    cross = pix_phasors * np.conj(ref_phasor)
+    phase_offsets = np.angle(cross)  # [-pi, pi]
+
+    max_amp = float(np.percentile(amp_arr, 98)) if len(amp_arr) > 0 else 1.0
+    max_amp = max(1e-8, max_amp)
+    amp_norm = np.clip(amp_arr / max_amp, 0.0, 1.0)
+
+    return {
+        "grid_w": int(grid_w),
+        "grid_h": int(grid_h),
+        "dom_freq_hz": [round(float(f), 3) for f in dom_freq],
+        "amp_norm": [round(float(a), 3) for a in amp_norm],
+        "phase_offset_rad": [round(float(ph), 3) for ph in phase_offsets],
+    }
+
+
+def _estimate_hrv_rmssd(bp_sig: np.ndarray, fps: float, peak_hz: float | None) -> float | None:
+    """Estimate HRV RMSSD (ms) from systolic pulse peaks inside physiological beats."""
+    if len(bp_sig) < 12 or fps <= 0 or peak_hz is None or not (0.65 <= peak_hz <= 3.5):
+        return None
+    min_dist = max(2, int(round(0.32 * fps)))
+    peaks, _ = signal.find_peaks(bp_sig.astype(np.float64), distance=min_dist, prominence=np.std(bp_sig) * 0.25)
+    if len(peaks) < 3:
+        return None
+    ibis_ms = np.diff(peaks) * (1000.0 / float(fps))
+    ibis_ms = ibis_ms[(ibis_ms >= 300.0) & (ibis_ms <= 1600.0)]
+    if len(ibis_ms) < 2:
+        return None
+    rmssd = float(np.sqrt(np.mean(np.diff(ibis_ms) ** 2)))
+    return round(min(250.0, rmssd), 1)
+
+
 def _compute_probe_signals(
     stab_bgr_f32: np.ndarray,
     fps: float,
@@ -910,7 +1065,7 @@ def _compute_probe_signals(
     orig_size: tuple[int, int],
     cfg: EVMConfig,
 ) -> list[dict] | None:
-    """Compute bandpassed waveforms, amplitude (px & um), phase lag, delay, and coherence for POIs."""
+    """Compute bandpassed waveforms, amplitude (px & um), phase/xcorr lag, delay, and coherence for POIs."""
     if not cfg.probe_points:
         return None
     n_frames, h, w = stab_bgr_f32.shape[:3]
@@ -920,13 +1075,7 @@ def _compute_probe_signals(
     orig_w, orig_h = orig_size
     sx = float(w) / float(max(1, orig_w))
     sy = float(h) / float(max(1, orig_h))
-
-    um_per_px: float | None = None
-    if cfg.calibration:
-        px_dist = float(cfg.calibration.get("px_distance", 0.0)) * 0.5 * (sx + sy)
-        real_mm = float(cfg.calibration.get("real_mm", 0.0))
-        if px_dist > 1e-3 and real_mm > 0.0:
-            um_per_px = (real_mm * 1000.0) / px_dist
+    um_per_px = _calibration_to_um_per_px(cfg.calibration, sx, sy)
 
     axis_rad = (
         np.deg2rad(float(cfg.motion_axis_deg))
@@ -935,7 +1084,7 @@ def _compute_probe_signals(
     )
 
     raw_probes: list[tuple[dict, float, float, np.ndarray]] = []
-    for idx, p in enumerate(cfg.probe_points[:6]):
+    for p in cfg.probe_points[:6]:
         px = float(np.clip(float(p["x"]) * sx, 2.0, w - 3.0))
         py = float(np.clip(float(p["y"]) * sy, 2.0, h - 3.0))
         if cfg.mode == "motion":
@@ -959,7 +1108,6 @@ def _compute_probe_signals(
             if axis_rad is not None:
                 sig_bp = ux_bp * np.cos(axis_rad) + uy_bp * np.sin(axis_rad)
             else:
-                # Principal oscillation axis via covariance eigenvector
                 cov_xx = float(np.mean(ux_bp * ux_bp))
                 cov_yy = float(np.mean(uy_bp * uy_bp))
                 cov_xy = float(np.mean(ux_bp * uy_bp))
@@ -983,13 +1131,14 @@ def _compute_probe_signals(
             )[:, 0]
         raw_probes.append((p, px, py, sig_bp.astype(np.float64)))
 
-    # Dominant frequency & cross-spectrum reference (Probe 0)
     n_fft = max(256, 1 << int(np.ceil(np.log2(n_frames * 4))))
     hann = np.hanning(n_frames)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(fps))
     in_band = (freqs >= cfg.f_low * 0.9) & (freqs <= cfg.f_high * 1.1)
 
     ref_sig = raw_probes[0][3]
+    ref_norm = ref_sig - float(np.mean(ref_sig))
+    ref_std = float(np.linalg.norm(ref_norm))
     ref_fft = np.fft.rfft(ref_sig * hann, n=n_fft)
     ref_mags = np.abs(ref_fft)
     if np.any(in_band):
@@ -1010,7 +1159,6 @@ def _compute_probe_signals(
             pk = 1 + int(np.argmax(mags[1:])) if len(mags) > 1 else 0
         peak_hz = round(float(freqs[pk]), 3) if mags[pk] > 1e-8 and freqs[pk] > 0 else None
 
-        # Peak half-amplitude (95th percentile abs / RMS * sqrt(2) robust to single spike)
         peak_amp_px = float(max(np.percentile(np.abs(sig), 95), np.std(sig) * np.sqrt(2.0)))
         peak_amp_um = (
             round(peak_amp_px * um_per_px, 2) if (um_per_px is not None and cfg.mode == "motion") else None
@@ -1019,24 +1167,41 @@ def _compute_probe_signals(
         phase_deg: float | None = 0.0
         delay_ms: float | None = 0.0
         coherence: float | None = 1.0
+        xcorr_lag_ms: float | None = 0.0
+        xcorr_peak: float | None = 1.0
 
-        if idx > 0 and ref_freq > 0.05:
-            k0 = max(1, ref_peak_k - 1)
-            k1 = min(len(freqs), ref_peak_k + 2)
-            cross = np.sum(sig_fft[k0:k1] * np.conj(ref_fft[k0:k1]))
-            p_xx = float(np.sum(np.abs(ref_fft[k0:k1]) ** 2))
-            p_yy = float(np.sum(np.abs(sig_fft[k0:k1]) ** 2))
-            if p_xx > 1e-12 and p_yy > 1e-12:
-                coh = float((np.abs(cross) ** 2) / (p_xx * p_yy))
-                coherence = round(min(1.0, max(0.0, coh)), 3)
-                ang_rad = float(np.angle(sig_fft[ref_peak_k] * np.conj(ref_fft[ref_peak_k])))
-                deg = float(np.rad2deg(ang_rad))
-                phase_deg = round(deg, 1)
-                delay_ms = round((deg / 360.0) * (1000.0 / ref_freq), 2)
-            else:
-                phase_deg = None
-                delay_ms = None
-                coherence = None
+        if idx > 0:
+            if ref_freq > 0.05:
+                k0 = max(1, ref_peak_k - 1)
+                k1 = min(len(freqs), ref_peak_k + 2)
+                cross = np.sum(sig_fft[k0:k1] * np.conj(ref_fft[k0:k1]))
+                p_xx = float(np.sum(np.abs(ref_fft[k0:k1]) ** 2))
+                p_yy = float(np.sum(np.abs(sig_fft[k0:k1]) ** 2))
+                if p_xx > 1e-12 and p_yy > 1e-12:
+                    coh = float((np.abs(cross) ** 2) / (p_xx * p_yy))
+                    coherence = round(min(1.0, max(0.0, coh)), 3)
+                    ang_rad = float(np.angle(sig_fft[ref_peak_k] * np.conj(ref_fft[ref_peak_k])))
+                    deg = float(np.rad2deg(ang_rad))
+                    phase_deg = round(deg, 1)
+                    delay_ms = round((deg / 360.0) * (1000.0 / ref_freq), 2)
+                else:
+                    phase_deg = None
+                    delay_ms = None
+                    coherence = None
+
+            sig_norm = sig - float(np.mean(sig))
+            sig_std = float(np.linalg.norm(sig_norm))
+            if ref_std > 1e-10 and sig_std > 1e-10:
+                cc = signal.correlate(sig_norm, ref_norm, mode="full") / (sig_std * ref_std)
+                lags = signal.correlation_lags(len(sig_norm), len(ref_norm), mode="full")
+                max_lag_frames = max(2, int(round(fps * 0.5)))
+                win_mask = np.abs(lags) <= max_lag_frames
+                if np.any(win_mask):
+                    sub_cc = cc[win_mask]
+                    sub_lags = lags[win_mask]
+                    best_i = int(np.argmax(sub_cc))
+                    xcorr_peak = round(float(sub_cc[best_i]), 3)
+                    xcorr_lag_ms = round(float(sub_lags[best_i]) * (1000.0 / float(fps)), 2)
 
         results.append(
             {
@@ -1052,6 +1217,8 @@ def _compute_probe_signals(
                 "phase_deg": phase_deg,
                 "delay_ms": delay_ms,
                 "coherence": coherence,
+                "xcorr_lag_ms": xcorr_lag_ms,
+                "xcorr_peak": xcorr_peak,
             }
         )
 
@@ -1064,15 +1231,18 @@ def _compute_signal_analysis(
     fps: float,
     ref_idx: int,
     orig_size: tuple[int, int],
+    roi: tuple[int, int, int, int] | None,
     cfg: EVMConfig,
+    audio_waveform: list[float] | None = None,
 ) -> dict | None:
-    """Extract bandpassed 1D signal waveform, POS/CHROM rPPG, STFT spectrogram, and virtual sensors."""
+    """Extract bandpassed 1D signal waveform, Welch PSD, orbits, vitals, spatial maps, and virtual sensors."""
     n_frames = len(target_bgr_f32)
     if n_frames < 2:
         return None
 
     rppg_used: Literal["pos", "chrom", "yiq"] | None = None
     skin_pct: float | None = None
+    breathing_raw: np.ndarray | None = None
 
     if cfg.mode == "motion":
         luma = (
@@ -1100,6 +1270,7 @@ def _compute_signal_analysis(
                 raw_1d = np.mean(luma, axis=(1, 2)).astype(np.float32)
         else:
             raw_1d = np.mean(luma, axis=(1, 2)).astype(np.float32)
+        breathing_raw = raw_1d
     else:
         rppg_used = cfg.rppg_method
         ref_frame = target_bgr_f32[min(ref_idx, n_frames - 1)]
@@ -1112,66 +1283,210 @@ def _compute_signal_analysis(
         else:
             rgb_means = np.mean(rgb, axis=(1, 2))
         raw_1d = _extract_rppg_1d(rgb_means, fps=fps, method=cfg.rppg_method)
+        breathing_raw = np.mean(rgb_means, axis=1).astype(np.float32)
+
+    eff_fps = float(fps)
+    vfr_resampled = False
+    raw_for_bp = raw_1d.astype(np.float64)
+    times_list = [round(float(t / eff_fps), 4) for t in range(n_frames)]
+    if cfg.frame_timestamps and len(cfg.frame_timestamps) == n_frames:
+        raw_res, uni_t, uni_fps, did_res = resample_vfr_1d(
+            raw_for_bp, cfg.frame_timestamps, target_fps=eff_fps
+        )
+        if did_res:
+            raw_for_bp = raw_res
+            eff_fps = uni_fps
+            vfr_resampled = True
+            times_list = [round(float(tv), 4) for tv in uni_t]
 
     bp_1d = apply_temporal_filter(
-        raw_1d[:, None],
-        fps=fps,
+        raw_for_bp[:, None].astype(np.float32),
+        fps=eff_fps,
         f_low=cfg.f_low,
         f_high=cfg.f_high,
-        filter_type=cfg.filter_type,
+        filter_type="butterworth" if cfg.filter_type == "acceleration" else cfg.filter_type,
         axis=0,
     )[:, 0]
 
-    # Zero-padded Hann-windowed FFT for smooth peak resolution
+    # Zero-padded Hann-windowed FFT + Welch PSD
     n_fft = max(256, 1 << int(np.ceil(np.log2(max(8, n_frames) * 4))))
     hann = np.hanning(n_frames) if n_frames >= 4 else np.ones(n_frames)
-    all_freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(fps))
+    all_freqs = np.fft.rfftfreq(n_fft, d=1.0 / eff_fps)
     all_mags = np.abs(np.fft.rfft(bp_1d.astype(np.float64) * hann, n=n_fft))
-    max_freq = min(0.5 * float(fps), max(15.0, float(cfg.f_high) * 1.4))
+    max_freq = min(0.5 * eff_fps, max(15.0, float(cfg.f_high) * 1.4))
     mask = (all_freqs > 0.0) & (all_freqs <= max_freq)
     freqs = all_freqs[mask]
     mags = all_mags[mask]
 
+    w_freqs_raw, w_mags_raw = compute_welch_psd(bp_1d, fps=eff_fps)
+    w_mask = (w_freqs_raw > 0.0) & (w_freqs_raw <= max_freq)
+    w_freqs = w_freqs_raw[w_mask] if len(w_freqs_raw) > 0 else np.zeros(0)
+    w_mags = w_mags_raw[w_mask] if len(w_mags_raw) > 0 else np.zeros(0)
+
+    active_freqs = w_freqs if (cfg.spectrum_method == "welch" and len(w_freqs) > 2) else freqs
+    active_mags = w_mags if (cfg.spectrum_method == "welch" and len(w_mags) > 2) else mags
+
     peak_freq_hz: float | None = None
     peak_bpm: float | None = None
     snr: float | None = None
+    snr_db: float | None = None
+    harmonics_hz: list[float] = []
 
-    if len(freqs) > 0:
-        in_band = (freqs >= cfg.f_low * 0.9) & (freqs <= cfg.f_high * 1.1)
+    if len(active_freqs) > 0:
+        in_band = (active_freqs >= cfg.f_low * 0.9) & (active_freqs <= cfg.f_high * 1.1)
         if np.any(in_band):
             band_indices = np.flatnonzero(in_band)
-            peak_idx = int(band_indices[int(np.argmax(mags[band_indices]))])
-        elif len(freqs) > 1:
-            peak_idx = int(np.argmax(mags))
+            peak_idx = int(band_indices[int(np.argmax(active_mags[band_indices]))])
+        elif len(active_freqs) > 1:
+            peak_idx = int(np.argmax(active_mags))
         else:
             peak_idx = 0
 
-        peak_mag = float(mags[peak_idx])
-        if peak_mag > 1e-8 and freqs[peak_idx] > 0.0:
-            peak_freq_hz = round(float(freqs[peak_idx]), 2)
+        peak_mag = float(active_mags[peak_idx])
+        if peak_mag > 1e-8 and active_freqs[peak_idx] > 0.0:
+            peak_freq_hz = round(float(active_freqs[peak_idx]), 2)
             peak_bpm = (
                 round(peak_freq_hz * 60.0, 1)
                 if (0.45 <= peak_freq_hz <= 3.5)
                 else None
             )
-            median_mag = float(np.median(mags))
+            median_mag = float(np.median(active_mags))
             snr = round(peak_mag / max(1e-6, median_mag), 1)
 
+            # True band-power SNR_dB = 10 log10(P_peak+-0.15 / (P_band - P_peak+-0.15))
+            if np.any(in_band):
+                sig_mask = np.abs(active_freqs - peak_freq_hz) <= 0.15
+                p_all = float(np.sum(active_mags[in_band] ** 2))
+                p_sig = float(np.sum(active_mags[in_band & sig_mask] ** 2))
+                p_noise = max(1e-12, p_all - p_sig)
+                snr_db = round(float(10.0 * np.log10(max(1e-12, p_sig) / p_noise)), 2)
+
+            # Top-3 harmonics inside displayed range
+            if len(active_mags) >= 5:
+                h_idx, _ = signal.find_peaks(active_mags, distance=max(2, len(active_mags) // 25))
+                if len(h_idx) > 0:
+                    sorted_h = sorted(h_idx, key=lambda idx: float(active_mags[idx]), reverse=True)[:3]
+                    harmonics_hz = [round(float(active_freqs[i]), 2) for i in sorted_h]
+
+    # Dual-band breathing rate (0.15..0.45 Hz) + HRV RMSSD (if pulse detected)
+    breathing_rpm: float | None = None
+    if n_frames >= 16 and eff_fps > 2.0 and breathing_raw is not None:
+        try:
+            breath_bp = apply_temporal_filter(
+                breathing_raw[:, None].astype(np.float32),
+                fps=eff_fps,
+                f_low=0.15,
+                f_high=min(0.48, 0.45 * eff_fps),
+                filter_type="butterworth",
+                axis=0,
+            )[:, 0]
+            bfreqs = np.fft.rfftfreq(n_fft, d=1.0 / eff_fps)
+            bmags = np.abs(np.fft.rfft(breath_bp.astype(np.float64) * hann, n=n_fft))
+            bmask = (bfreqs >= 0.15) & (bfreqs <= 0.48)
+            if np.any(bmask):
+                b_idx = np.flatnonzero(bmask)
+                b_pk = int(b_idx[int(np.argmax(bmags[b_idx]))])
+                if bmags[b_pk] > np.median(bmags[b_idx]) * 1.4:
+                    breathing_rpm = round(float(bfreqs[b_pk]) * 60.0, 1)
+        except Exception:
+            breathing_rpm = None
+
+    hrv_rmssd_ms = _estimate_hrv_rmssd(bp_1d, fps=eff_fps, peak_hz=peak_freq_hz)
+
+    # 2D X/Y Motion Orbit from center of ROI / frame
+    orbit_dx: list[float] | None = None
+    orbit_dy: list[float] | None = None
+    if n_frames >= 8:
+        _, fh, fw = stab_bgr_f32.shape[:3]
+        if roi is not None:
+            ocx = roi[0] + roi[2] * 0.5
+            ocy = roi[1] + roi[3] * 0.5
+        else:
+            ocx = fw * 0.5
+            ocy = fh * 0.5
+        ou_x, ou_y = _track_probe_displacement_lk(stab_bgr_f32, ocx, ocy, ref_idx=ref_idx)
+        ou_x_bp = apply_temporal_filter(
+            ou_x[:, None].astype(np.float32),
+            fps=eff_fps,
+            f_low=cfg.f_low,
+            f_high=cfg.f_high,
+            filter_type="butterworth" if cfg.filter_type == "acceleration" else cfg.filter_type,
+            axis=0,
+        )[:, 0]
+        ou_y_bp = apply_temporal_filter(
+            ou_y[:, None].astype(np.float32),
+            fps=eff_fps,
+            f_low=cfg.f_low,
+            f_high=cfg.f_high,
+            filter_type="butterworth" if cfg.filter_type == "acceleration" else cfg.filter_type,
+            axis=0,
+        )[:, 0]
+        orbit_dx = [round(float(v), 5) for v in ou_x_bp]
+        orbit_dy = [round(float(v), 5) for v in ou_y_bp]
+
+    spatial_maps = _compute_spatial_maps(
+        stab_bgr_f32, ref_waveform=bp_1d, fps=eff_fps, f_low=cfg.f_low, f_high=cfg.f_high
+    )
     spectrogram = _compute_stft_spectrogram(
-        bp_1d, fps=fps, f_high=cfg.f_high, max_freq_show=max_freq
+        bp_1d, fps=eff_fps, f_high=cfg.f_high, max_freq_show=max_freq
     )
     probe_signals = _compute_probe_signals(
-        stab_bgr_f32, fps=fps, ref_idx=ref_idx, orig_size=orig_size, cfg=cfg
+        stab_bgr_f32, fps=eff_fps, ref_idx=ref_idx, orig_size=orig_size, cfg=cfg
+    )
+
+    anomaly_alerts: list[dict] = []
+    if peak_bpm is not None and peak_bpm < 50.0:
+        anomaly_alerts.append(
+            {
+                "level": "warning",
+                "code": "low_bpm",
+                "message": f"Detected pulse ({peak_bpm:.0f} BPM) is unusually low (<50 BPM); verify lighting and steady framing.",
+            }
+        )
+    elif peak_bpm is not None and peak_bpm > 130.0:
+        anomaly_alerts.append(
+            {
+                "level": "warning",
+                "code": "high_bpm",
+                "message": f"Detected pulse ({peak_bpm:.0f} BPM) is elevated (>130 BPM); check for motion harmonics.",
+            }
+        )
+    if snr_db is not None and snr_db < 3.0:
+        anomaly_alerts.append(
+            {
+                "level": "info",
+                "code": "low_snr_db",
+                "message": f"Low band-power SNR ({snr_db:.1f} dB < 3 dB); try tightening ROI or switching to Welch PSD.",
+            }
+        )
+
+    final_audio = (
+        audio_waveform
+        if audio_waveform is not None and len(audio_waveform) == n_frames
+        else [round(float(v), 6) for v in bp_1d]
     )
 
     return {
-        "times": [round(float(t / fps), 4) for t in range(n_frames)],
+        "times": times_list,
         "waveform": [round(float(v), 6) for v in bp_1d],
         "freqs": [round(float(f), 3) for f in freqs],
         "magnitudes": [round(float(m), 4) for m in mags],
         "peak_freq_hz": peak_freq_hz,
         "peak_bpm": peak_bpm,
         "snr": snr,
+        "snr_db": snr_db,
+        "spectrum_method_used": cfg.spectrum_method,
+        "welch_freqs": [round(float(f), 3) for f in w_freqs],
+        "welch_magnitudes": [round(float(m), 4) for m in w_mags],
+        "harmonics_hz": harmonics_hz,
+        "audio_waveform": final_audio,
+        "orbit_dx": orbit_dx,
+        "orbit_dy": orbit_dy,
+        "spatial_maps": spatial_maps,
+        "breathing_rpm": breathing_rpm,
+        "hrv_rmssd_ms": hrv_rmssd_ms,
+        "anomaly_alerts": anomaly_alerts,
+        "vfr_resampled": vfr_resampled,
         "spectrogram": spectrogram,
         "probe_signals": probe_signals,
         "rppg_method_used": rppg_used,
@@ -1360,13 +1675,30 @@ def run_evm_pipeline(
         fps=effective_fps,
         ref_idx=ref_idx,
         orig_size=eff_orig_size,
+        roi=scaled_roi,
         cfg=cfg,
     )
+
+    brush_weight_full: np.ndarray | None = None
+    if cfg.brush_mask and cfg.brush_mask.get("data"):
+        bw = int(cfg.brush_mask["width"])
+        bh = int(cfg.brush_mask["height"])
+        raw_m = np.asarray(cfg.brush_mask["data"], dtype=np.float32).reshape((bh, bw)) / 255.0
+        resized_m = cv2.resize(raw_m, (w, h), interpolation=cv2.INTER_LINEAR)
+        brush_weight_full = cv2.GaussianBlur(resized_m, (5, 5), 1.0)[..., None].astype(np.float32)
+
+    skin_weight_full: np.ndarray | None = None
+    if cfg.mode == "color" and cfg.apply_skin_mask_video:
+        sm, _ = _compute_skin_mask_bgr_f32(clean_stab_f32[ref_idx])
+        sm_f = cv2.GaussianBlur(sm.astype(np.float32), (7, 7), 1.5)[..., None]
+        skin_weight_full = np.clip(sm_f, 0.0, 1.0)
 
     algo_label = (
         f"{cfg.mode}/{cfg.motion_algorithm}" if cfg.mode == "motion" else cfg.mode
     )
     report("filtering", 40.0, f"Running {algo_label} magnification ({cfg.filter_type})")
+
+    audio_waveform: list[float] | None = None
 
     if effective_mode == "object_track" and scaled_roi is not None and transforms is not None:
         rx, ry, rw, rh = scaled_roi
@@ -1384,7 +1716,7 @@ def run_evm_pipeline(
         filter_roi_yiq = (
             roi_yiq if filter_roi_f32 is target_roi_f32 else bgr_to_yiq(filter_roi_f32)
         )
-        roi_delta = _compute_delta_yiq(filter_roi_yiq, fps=effective_fps, cfg=cfg)
+        roi_delta, audio_waveform = _compute_delta_yiq(filter_roi_yiq, fps=effective_fps, cfg=cfg)
 
         if cfg.mode == "color" and cfg.compensate_exposure:
             outside_mask = np.ones((h, w), dtype=bool)
@@ -1406,6 +1738,11 @@ def run_evm_pipeline(
 
         if cfg.reject_outlier_frames and flagged_frames:
             roi_delta *= frame_envelope[:, None, None, None]
+
+        if brush_weight_full is not None:
+            roi_delta *= brush_weight_full[ry : ry + rh, rx : rx + rw][None, ...]
+        if skin_weight_full is not None:
+            roi_delta *= skin_weight_full[ry : ry + rh, rx : rx + rw][None, ...]
 
         feather = _elliptical_foreground_mask(target_roi_f32[ref_idx], feather_px=6)
 
@@ -1446,7 +1783,7 @@ def run_evm_pipeline(
         if effective_mode == "roi_crop" and scaled_roi is not None:
             rx, ry, rw, rh = scaled_roi
             roi_yiq = filter_yiq[:, ry : ry + rh, rx : rx + rw, :]
-            roi_delta = _compute_delta_yiq(roi_yiq, fps=effective_fps, cfg=cfg)
+            roi_delta, audio_waveform = _compute_delta_yiq(roi_yiq, fps=effective_fps, cfg=cfg)
 
             if cfg.mode == "color" and cfg.compensate_exposure:
                 outside_mask = np.ones((h, w), dtype=bool)
@@ -1469,7 +1806,7 @@ def run_evm_pipeline(
             delta_yiq = np.zeros_like(stab_yiq)
             delta_yiq[:, ry : ry + rh, rx : rx + rw, :] = roi_delta * feather
         else:
-            delta_yiq = _compute_delta_yiq(filter_yiq, fps=effective_fps, cfg=cfg)
+            delta_yiq, audio_waveform = _compute_delta_yiq(filter_yiq, fps=effective_fps, cfg=cfg)
             if cfg.mode == "color" and cfg.compensate_exposure and scaled_roi is not None:
                 rx, ry, rw, rh = scaled_roi
                 outside_mask = np.ones((h, w), dtype=bool)
@@ -1482,6 +1819,11 @@ def run_evm_pipeline(
 
         if cfg.reject_outlier_frames and flagged_frames:
             delta_yiq *= frame_envelope[:, None, None, None]
+
+        if brush_weight_full is not None:
+            delta_yiq *= brush_weight_full[None, ...]
+        if skin_weight_full is not None:
+            delta_yiq *= skin_weight_full[None, ...]
 
         report("filtering", 75.0, "Compositing magnified signal")
         if not cfg.stabilize or cfg.output_stabilized or transforms is None:
@@ -1499,6 +1841,9 @@ def run_evm_pipeline(
             out_bgr = np.rint(np.clip(frames_f32 + unwarped_delta, 0.0, 1.0) * 255.0).astype(
                 np.uint8
             )
+
+    if audio_waveform and signal_analysis is not None:
+        signal_analysis["audio_waveform"] = audio_waveform
 
     elapsed = round(time.perf_counter() - t_start, 3)
     metrics = {

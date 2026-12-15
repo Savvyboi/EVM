@@ -610,3 +610,79 @@ def test_pos_rppg_virtual_sensors_phase_lag_and_calibration():
     assert probes[0]["peak_amp_um"] is not None and probes[0]["peak_amp_um"] > 10.0
     assert abs(probes[1]["phase_deg"]) > 135.0
     assert probes[1]["coherence"] > 0.75
+    assert probes[1]["xcorr_lag_ms"] is not None
+    assert probes[1]["xcorr_peak"] is not None
+
+
+def test_unified_roadmap_backend_features():
+    """Verify Welch PSD, VFR resampling, acceleration filter, directional modes, alpha=-1, vitals, orbit & spatial maps."""
+    from app.core.temporal_filter import apply_temporal_filter, compute_welch_psd, resample_vfr_1d
+
+    fs = 30.0
+    t_arr = np.arange(120, dtype=np.float64) / fs
+    sig = np.sin(2.0 * np.pi * 2.1 * t_arr) + 0.1 * np.random.default_rng(7).normal(size=120)
+    w_freqs, w_mags = compute_welch_psd(sig, fps=fs)
+    assert len(w_freqs) > 10 and len(w_freqs) == len(w_mags)
+    peak_w = w_freqs[int(np.argmax(w_mags))]
+    assert abs(peak_w - 2.1) <= 0.35
+
+    # Irregular timestamp resampling recovery
+    irr_t = np.cumsum([0.0] + [0.024 if i % 2 == 0 else 0.048 for i in range(59)])
+    irr_v = np.sin(2.0 * np.pi * 1.5 * irr_t)
+    uni_v, uni_t, eff_fs, was_res = resample_vfr_1d(irr_v, irr_t)
+    assert was_res is True
+    assert len(uni_v) == len(uni_t)
+    assert eff_fs > 15.0
+
+    # Temporal acceleration filter runs cleanly
+    vol = np.random.default_rng(1).normal(size=(48, 4, 4, 3)).astype(np.float32)
+    filtered = apply_temporal_filter(vol, fps=fs, f_low=1.0, f_high=3.0, filter_type="acceleration")
+    assert filtered.shape == vol.shape
+
+    # Full pipeline with negative alpha attenuation, radial directional mode, welch, and brush mask
+    frames, meta = generate_synthetic_frames(
+        duration_sec=3.0,
+        fps=30.0,
+        width=160,
+        height=120,
+        signal_type="motion",
+        shake_amp=0.0,
+        seed=21,
+    )
+    in_edge = np.mean(frames[:, 56:64, 96:102, :].astype(np.float32), axis=(1, 2, 3))
+    in_amp = _band_amplitude_at_freq(in_edge, meta["fps"], 2.0)
+
+    out_att, metrics = run_evm_pipeline(
+        frames,
+        fps=meta["fps"],
+        config=EVMConfig(
+            mode="motion",
+            motion_algorithm="riesz",
+            directional_mode="radial",
+            directional_sharpness=2.0,
+            spectrum_method="welch",
+            alpha=-1.0,
+            f_low=1.5,
+            f_high=2.5,
+            stabilize=False,
+            brush_mask={"width": 8, "height": 6, "data": [255] * 48},
+        ),
+    )
+    out_edge = np.mean(out_att[:, 56:64, 96:102, :].astype(np.float32), axis=(1, 2, 3))
+    assert _band_amplitude_at_freq(out_edge, meta["fps"], 2.0) < in_amp * 0.85
+
+    sa = metrics["signal_analysis"]
+    assert sa["spectrum_method_used"] == "welch"
+    assert sa["welch_freqs"] is not None and len(sa["welch_freqs"]) > 4
+    assert sa["orbit_dx"] is not None and len(sa["orbit_dx"]) == frames.shape[0]
+    assert sa["orbit_dy"] is not None and len(sa["orbit_dy"]) == frames.shape[0]
+    assert (
+        sa["spatial_maps"] is not None
+        and sa["spatial_maps"]["grid_w"] >= 12
+        and len(sa["spatial_maps"]["dom_freq_hz"])
+        == sa["spatial_maps"]["grid_w"] * sa["spatial_maps"]["grid_h"]
+    )
+    assert sa["audio_waveform"] is not None and len(sa["audio_waveform"]) == frames.shape[0]
+    assert sa["snr_db"] is not None
+    assert isinstance(sa["harmonics_hz"], list)
+

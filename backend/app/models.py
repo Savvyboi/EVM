@@ -18,6 +18,8 @@ class UploadResponse(BaseModel):
     thumbnail_data_url: str
     original_url: str
     default_roi: list[int] | None = None
+    frame_timestamps: list[float] | None = None
+    vfr_jitter_pct: float | None = None
 
 
 class ProbePoint(BaseModel):
@@ -30,6 +32,13 @@ class ProbePoint(BaseModel):
 class ScaleCalibration(BaseModel):
     px_distance: float = Field(..., gt=0.0)
     real_mm: float = Field(..., gt=0.0)
+    unit: Literal["mm", "um", "cm", "in", "mils"] = "mm"
+
+
+class BrushMask(BaseModel):
+    width: int = Field(..., gt=0)
+    height: int = Field(..., gt=0)
+    data: list[int]
 
 
 class QualityWarning(BaseModel):
@@ -38,10 +47,24 @@ class QualityWarning(BaseModel):
     message: str
 
 
+class AnomalyAlert(BaseModel):
+    level: Literal["info", "warning"]
+    code: str
+    message: str
+
+
 class SpectrogramData(BaseModel):
     times: list[float]
     freqs: list[float]
     power: list[list[float]]
+
+
+class SpatialMaps(BaseModel):
+    grid_w: int
+    grid_h: int
+    dom_freq_hz: list[float]
+    amp_norm: list[float]
+    phase_offset_rad: list[float]
 
 
 class ProbeSignal(BaseModel):
@@ -57,6 +80,8 @@ class ProbeSignal(BaseModel):
     phase_deg: float | None = None
     delay_ms: float | None = None
     coherence: float | None = None
+    xcorr_lag_ms: float | None = None
+    xcorr_peak: float | None = None
 
 
 class SignalSpectrum(BaseModel):
@@ -67,6 +92,19 @@ class SignalSpectrum(BaseModel):
     peak_freq_hz: float | None = None
     peak_bpm: float | None = None
     snr: float | None = None
+    snr_db: float | None = None
+    spectrum_method_used: Literal["fft", "welch"] = "fft"
+    welch_freqs: list[float] | None = None
+    welch_magnitudes: list[float] | None = None
+    harmonics_hz: list[float] | None = None
+    audio_waveform: list[float] | None = None
+    orbit_dx: list[float] | None = None
+    orbit_dy: list[float] | None = None
+    spatial_maps: SpatialMaps | None = None
+    breathing_rpm: float | None = None
+    hrv_rmssd_ms: float | None = None
+    anomaly_alerts: list[AnomalyAlert] | None = None
+    vfr_resampled: bool = False
     spectrogram: SpectrogramData | None = None
     probe_signals: list[ProbeSignal] | None = None
     rppg_method_used: Literal["pos", "chrom", "yiq"] | None = None
@@ -75,13 +113,13 @@ class SignalSpectrum(BaseModel):
 
 class EVMParams(BaseModel):
     mode: Literal["color", "motion"] = "motion"
-    alpha: float = Field(20.0, ge=0.0, le=200.0)
+    alpha: float = Field(20.0, ge=-1.0, le=200.0)
     f_low: float = Field(0.8, gt=0.0)
     f_high: float = Field(2.0, gt=0.0)
     pyramid_levels: int = Field(4, ge=2, le=7)
     lambda_c: float = Field(16.0, gt=0.0, le=200.0)
     chrom_attenuation: float = Field(0.1, ge=0.0, le=1.0)
-    filter_type: Literal["butterworth", "ideal"] = "butterworth"
+    filter_type: Literal["butterworth", "ideal", "acceleration"] = "butterworth"
     stabilize: bool = True
     tracking_mode: Literal["global", "object_track", "roi_crop"] = "global"
     non_rigid_refinement: bool = True
@@ -89,13 +127,19 @@ class EVMParams(BaseModel):
     roi: list[int] | None = None
     full_resolution: bool = False
     motion_algorithm: Literal["riesz", "acceleration", "linear"] = "riesz"
+    directional_mode: Literal["omni", "horizontal", "vertical", "radial", "custom"] = "omni"
+    directional_sharpness: float = Field(2.0, ge=1.0, le=8.0)
     motion_axis_deg: float | None = Field(None, ge=0.0, le=180.0)
     deblock_denoise: bool = True
     reject_outlier_frames: bool = True
     rolling_shutter_correction: bool = False
     rppg_method: Literal["pos", "chrom", "yiq"] = "pos"
     skin_mask_only: bool = True
+    apply_skin_mask_video: bool = False
+    spectrum_method: Literal["fft", "welch"] = "fft"
     capture_fps_override: float | None = Field(None, gt=1.0, le=1000.0)
+    frame_timestamps: list[float] | None = None
+    brush_mask: BrushMask | None = None
     probe_points: list[ProbePoint] | None = None
     calibration: ScaleCalibration | None = None
     band_split_stabilization: bool = True
